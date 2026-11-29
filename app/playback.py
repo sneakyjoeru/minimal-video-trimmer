@@ -132,7 +132,7 @@ class PlaybackEngine(QObject):
 
     def __init__(self, src: str, model: TrimModel, fps=None, height: int = 480,
                  width: int = 854, present_interval_ms: int | None = None,
-                 parent=None):
+                 parent=None, ranges: list[tuple[int, int]] | None = None):
         super().__init__(parent)
         self._src = src
         self._model = model
@@ -140,7 +140,9 @@ class PlaybackEngine(QObject):
         self._height = height
         self._width = width
         self._present_ms = present_interval_ms   # None -> 1000/fps (real time)
-        self._ranges = model.kept_ranges()
+        # ranges override lets the UI preview a KEYFRAME cut (segments start at
+        # the keyframe before the cut) instead of the frame-accurate ones
+        self._ranges = list(ranges) if ranges else model.kept_ranges()
         self._idx = 0
         self._pipe: _SegmentPipe | None = None
         self._timer = QTimer(self)          # presenter: paced frame delivery

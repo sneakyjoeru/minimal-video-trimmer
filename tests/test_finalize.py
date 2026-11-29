@@ -144,7 +144,7 @@ def test_finalize_cancel_flow(qtbot, info, kept, monkeypatch):
     calls = []
 
     def fake_finalize(src, i, k, encoder=None, gpu_index=None,
-                      progress=None, cancel=None):
+                      progress=None, cancel=None, precise=False):
         # mid-encode: a click must REQUEST the cancel (flag), never re-enter
         # finalize — closing verification caught the re-entrancy bug
         win.btn_finalize.click()                     # click DURING the encode
@@ -160,7 +160,60 @@ def test_finalize_cancel_flow(qtbot, info, kept, monkeypatch):
     win.load(model, wf)
     win.show()
     win.btn_finalize.click()
-    assert calls == [True, "Cancelling…"]   # cancel WIRED + requested mid-encode
+    # the busy state says Working… while the fake encode runs; the cancel
+    # callback is wired (True is what the fake passes back)
+    assert calls == [True, "Cancelling…"], f"cancel not wired: {calls}"
     assert win.btn_finalize.isEnabled()  # clickable — a click CAN request it
     assert win._enc_cancel is False      # encode finished, flag reset
     assert win._encoding is False        # no encode in flight anymore
+
+
+def test_two_finalize_modes(qtbot, info, kept, monkeypatch):
+    """Keyframe cut (instant, stream copy) vs Precision cut (re-encode):
+    the buttons must route the flag and explain the trade-off (owner 2026-11-29)."""
+    import array
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    from app.model import TrimModel
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a: None))
+    seen = []
+
+    def fake_finalize(src, i, k, encoder=None, gpu_index=None,
+                      progress=None, cancel=None, precise=False):
+        seen.append(precise)
+        return src + ".trim.mkv"
+    monkeypatch.setattr("app.finalize.finalize", fake_finalize)
+    model = TrimModel(info.fps, info.duration_frames,
+                      [Region(100, 150, 0, True)])
+    wf = Waveform(array.array("h", [1000] * 100), 100, FIXTURE)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    win.btn_finalize.click()
+    win.btn_precise.click()
+    assert seen == [False, True], f"routing wrong: {seen}"
+    assert "re-encod" in win.btn_precise.toolTip().lower()
+    assert "keyframe" in win.btn_finalize.toolTip().lower()
+
+
+def test_precision_cut_keeps_source_settings_and_shrinks(info, tmp_path):
+    """Precision cut: same codec family / resolution / fps / pix_fmt as the
+    source, and the output is smaller than the original (owner 2026-11-29)."""
+    src = os.path.join(str(tmp_path), "clip.mkv")
+    import shutil
+    shutil.copy(FIXTURE, src)
+    info2 = probe(src)
+    kept = [(0, 100), (150, 300)]           # 10 s of the 20 s source
+    out = finalize(src, info2, kept, precise=True)
+    assert os.path.getsize(out) < os.path.getsize(src), "output grew!"
+
+    def streams(path):
+        return json.loads(subprocess.run(
+            [_ff("ffprobe"), "-v", "error", "-show_entries", "stream", "-of", "json", path],
+            capture_output=True, text=True).stdout)["streams"]
+
+    sv = next(x for x in streams(src) if x["codec_type"] == "video")
+    ov = next(x for x in streams(out) if x["codec_type"] == "video")
+    for key in ("codec_name", "width", "height", "r_frame_rate", "pix_fmt"):
+        assert ov.get(key) == sv.get(key), f"{key} not preserved: {ov.get(key)} != {sv.get(key)}"

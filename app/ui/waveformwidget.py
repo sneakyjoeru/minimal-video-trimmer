@@ -6,9 +6,9 @@ from __future__ import annotations
 
 from fractions import Fraction
 
-from PySide6.QtCore import Qt, QRect, Signal
+from PySide6.QtCore import QPoint, Qt, QRect, Signal
 from PySide6.QtGui import (QBrush, QColor, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QWheelEvent)
+                           QPainterPath, QPen, QPolygon, QWheelEvent)
 from PySide6.QtWidgets import QWidget, QSizePolicy
 
 from ..model import TRACK_COLORS, TrimModel
@@ -45,6 +45,7 @@ MARKER_COLOR = QColor(250, 204, 21)          # amber, distinct from lanes
 PEN_MARKER = QPen(MARKER_COLOR, 2, Qt.DashLine)
 PEN_MARKER_TEXT = QPen(MARKER_COLOR, 1)
 BRUSH_MARKER_BADGE = QBrush(QColor(40, 40, 40, 235))
+BRUSH_CUT = QBrush(QColor(255, 122, 184))     # keyframe-cut triangle (pink)
 PEN_MARKER_BADGE_TEXT = QPen(QColor(250, 204, 21), 1)
 
 
@@ -56,6 +57,7 @@ class WaveformWidget(QWidget):
     marker_close_requested = Signal(int)   # index into sorted markers
     marker_moved = Signal(int, int)        # (index into sorted markers, frame)
     marker_add_requested = Signal(int)     # double-click at this frame
+    region_right_clicked = Signal(int)     # right-click: delete/restore region
     markers_settled = Signal()             # marker drag released
 
     def __init__(self, parent=None):
@@ -68,6 +70,7 @@ class WaveformWidget(QWidget):
         self._playhead_color: QColor = WHITE
         self._markers: list[float] = []        # pending marker times (source s)
         self._marker_xs: list[float] = []      # paint-time x of each marker
+        self._cut_points: list[float] = []     # where a keyframe cut lands (s)
         self._drag_marker: int | None = None   # marker being dragged by its grip
         self._pan_armed = False                # button held: drag = pan
         self._pan_origin_x = 0.0
@@ -85,6 +88,12 @@ class WaveformWidget(QWidget):
         else:
             self._markers = [self._out_sec(f) for f in frames]
         self._marker_xs = [self.time_to_x(t) for t in sorted(self._markers)]
+        self.update()
+
+    def set_cut_preview(self, points: list[float]) -> None:
+        """Pink triangles at the bottom mark where a KEYFRAME cut will actually
+        start (owner 2026-11-29)."""
+        self._cut_points = list(points)
         self.update()
 
     def set_peaks(self, wf: Waveform) -> None:
@@ -235,7 +244,14 @@ class WaveformWidget(QWidget):
         f = int(round(self.x_to_time(x) * float(self._model.fps)))
         return max(0, min(f, self._model.duration_frames - 1))
     def mousePressEvent(self, ev):
-        if self._wf is None or ev.button() != Qt.LeftButton:
+        if self._wf is None:
+            return
+        if ev.button() == Qt.RightButton:
+            # right-click a region: delete it / restore it (owner 2026-11-29)
+            self.region_right_clicked.emit(
+                self._frame_at_x(float(ev.position().x())))
+            return
+        if ev.button() != Qt.LeftButton:
             return
         x = float(ev.position().x())
         y = float(ev.position().y())
@@ -396,6 +412,16 @@ class WaveformWidget(QWidget):
                 p.drawText(QRect(bx, 20, 16, 14), Qt.AlignCenter, "\u2261")
         else:
             self._marker_xs = []
+        # 2c) keyframe-cut preview: pink triangles at the bottom edge
+        for t in self._cut_points:
+            cx = self.time_to_x(t)
+            if not (0 <= cx <= w):
+                continue
+            p.setPen(Qt.NoPen)
+            p.setBrush(BRUSH_CUT)
+            p.drawPolygon(QPolygon([QPoint(int(cx) - 5, h - 1),
+                                    QPoint(int(cx) + 5, h - 1),
+                                    QPoint(int(cx), h - 9)]))
         # 3) playhead: 2 px line with a head matching the track under it
         px = self.time_to_x(self._playhead_sec)
         if 0 <= px <= w - 1:

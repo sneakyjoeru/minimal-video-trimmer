@@ -26,7 +26,7 @@ import threading
 import time
 from fractions import Fraction
 
-from .gpu import encoder_args
+from .gpu import bitrate_args, encoder_args, encoder_for_source
 from .probe import MediaInfo, _resolve
 
 AUDIO_BITRATE = "256k"
@@ -110,18 +110,77 @@ def _muxer_format(out_path: str) -> str:
             "m4v": "mp4", "m4a": "mp4"}.get(ext, "matroska")
 
 
+def source_video(info: MediaInfo) -> dict:
+    return next((s for s in info.streams if s.get("codec_type") == "video"), {})
+
+
+def _kbps(stream: dict, default: int) -> int:
+    """Stream bitrate in kbit/s; ffprobe writes 0 for VBR mkv streams, so a
+    non-usable value falls back to `default`."""
+    try:
+        k = int(stream.get("bit_rate") or 0) // 1000
+    except (TypeError, ValueError):
+        return default
+    return k if k >= 8 else default
+
+
+def precision_plan(info: MediaInfo, encoder: str) -> dict:
+    """What the re-encode should keep from the source (owner 2026-11-29).
+
+    - same codec family (H.264 stays H.264, HEVC stays HEVC) via the selected
+      vendor encoder,
+    - same pixel format when the encoder can take it,
+    - video bitrate capped at 90 % of the source videobitrate, audio at most
+      the source's per-track rate: a shorter clip is then ALWAYS smaller,
+    - source container/muxer and metadata.
+    """
+    v = source_video(info)
+    src_kbps = _kbps(v, 0)
+    if src_kbps < 100:                     # missing/VBR -> derive from the file
+        src_kbps = max(400, int(_file_kbps(info, 1000)))
+    target = int(src_kbps * 0.9)
+    audio_kbps = min(256, max(96, _kbps(info.audio_tracks[0], 128)
+                              if info.audio_tracks else 128))
+    pix = v.get("pix_fmt") or "yuv420p"
+    if pix not in ("yuv420p", "yuv420p10le", "yuv422p10le", "yuv444p",
+                   "yuv444p10le", "nv12"):
+        pix = "yuv420p"
+    return {"codec": encoder_for_source(encoder, v.get("codec_name")),
+            "target_kbps": target, "pix_fmt": pix, "audio_kbps": audio_kbps,
+            "src_codec": v.get("codec_name")}
+
+
+def _file_kbps(info: MediaInfo, default: int) -> int:
+    """Overall source bitrate from the file size (ffprobe often omits bit_rate
+    on mkv streams)."""
+    try:
+        size = os.path.getsize(info.path)
+        dur = float(info.duration_sec or 0)
+        return int(size * 8 / dur / 1000) if dur > 0 else default
+    except (OSError, TypeError, ValueError, AttributeError):
+        return default
+
+
 def build_command(src: str, info: MediaInfo, kept: list[tuple[int, int]],
                   out: str, encoder: str = "libx264",
                   gpu_index: int | None = None) -> list[str]:
-    """Full ffmpeg argv for the preferred pass (progress-safe, -y, -nostdin)."""
-    enc, enc_extra = encoder_args(encoder, gpu_index)
+    """Frame-accurate pass that keeps the source's parameters and cannot grow.
+
+    Codec family, pixel format and container come from the source, the video
+    bitrate is capped below the source's, audio never exceeds the source rate.
+    """
+    plan = precision_plan(info, encoder)
+    enc = plan["codec"]
+    _enc, _extra = encoder_args(encoder, gpu_index)
     argv = [_resolve("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", src,
             "-filter_complex", build_filter_graph(info, kept),
             "-map", "[vout]"]
     for a in range(len(info.audio_tracks)):
         argv += ["-map", f"[aout{a}]"]
-    argv += ["-c:v", enc, *enc_extra,
-             "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+    argv += ["-c:v", enc, *bitrate_args(enc, plan["target_kbps"]),
+             "-pix_fmt", plan["pix_fmt"],
+             "-c:a", "aac", "-b:a", f"{plan['audio_kbps']}k",
+             "-map_metadata", "0",
              "-progress", "pipe:1", "-nostats",
              "-f", _muxer_format(out), out]   # -f binds the OUTPUT file (.part)
     return argv
@@ -190,7 +249,8 @@ def _err_text(err_path: str) -> str:
 def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
              encoder: str = "libx264", gpu_index: int | None = None,
              cancel: callable | None = None,
-             progress: callable | None = None) -> str:
+             progress: callable | None = None,
+             precise: bool = False) -> str:
     """Trim + concatenate WITHOUT re-encoding, atomically.
 
     Default: one stream-copy ffmpeg run over a concat list (inpoint/outpoint
@@ -220,6 +280,10 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
             done = min(total_frames, int(ms * float(info.fps) / 1000))
             progress(done, total_frames)
 
+    if precise:
+        return _finalize_precise(src, info, kept, out, tmp, encoder, gpu_index,
+                                 cancel, progress, total_frames)
+
     # 2) lossless cut: concat list + `-c copy`
     tmp_dir = tempfile.mkdtemp(prefix="vt-finalize-")
     err_log = os.path.join(tmp_dir, "copy.stderr")
@@ -241,6 +305,16 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
         return out
 
     # 3) fallback: filtered re-encode (only when the source cannot be copied)
+    return _finalize_precise(src, info, kept, out, tmp, encoder, gpu_index,
+                             cancel, progress, total_frames)
+
+
+def _finalize_precise(src: str, info: MediaInfo, kept: list[tuple[int, int]],
+                      out: str, tmp: str, encoder: str,
+                      gpu_index: int | None, cancel: callable | None,
+                      progress: callable | None, total_frames: int) -> str:
+    """Frame-accurate pass: re-encodes the video (selected encoder) and every
+    audio track (AAC 256k) through a filtered concat."""
     argv = build_command(src, info, kept, tmp, encoder, gpu_index)
     err_log = tmp + ".stderr"
     rc = _run_child(argv, err_log, cancel)
@@ -248,8 +322,7 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
         why = _err_text(err_log)
         os.path.exists(tmp) and os.unlink(tmp)
         os.path.exists(err_log) and os.unlink(err_log)
-        raise FinalizeError(
-            f"stream copy failed ({copy_err[-200:]}); re-encode also failed: {why}")
+        raise FinalizeError(f"ffmpeg finalize failed: {why}")
     os.path.exists(err_log) and os.unlink(err_log)
     if progress:
         progress(total_frames, total_frames)

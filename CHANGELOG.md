@@ -2,6 +2,53 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.7 — 2026-11-29
+
+### Added
+- **Two play modes**: the normal play/`Space` previews the frame-accurate
+  (precision) result, the second play button previews the KEYFRAME cut — each
+  kept segment starts at the keyframe before the cut, so you see exactly what
+  the instant cut keeps.
+- **Cut status on the button**: an hourglass icon and “Working… (click to
+  cancel)” while a cut runs, then a green tick with “Done” for three seconds.
+  Clicking the running button cancels instead of starting a second cut.
+
+## v1.0.6 — 2026-11-29
+
+### Added
+- **Keyframe-cut preview**: small pink triangles along the bottom of the
+  timeline show where a keyframe cut will actually start (the keyframe at or
+  just before each kept range), so the difference from a precision cut is
+  visible before you press the button.
+
+### Changed
+- GPU selector is wider and taller — device names are readable instead of
+  being clipped.
+
+## v1.0.5 — 2026-11-29
+
+### Added
+- **Two finalize modes.**
+  - **Keyframe cut** (instant): stream copy, no re-encode, every stream keeps
+    the source parameters. Cuts snap to the nearest keyframe, so a fraction of
+    a second can shift at each cut.
+  - **Precision cut**: frame-accurate re-encode that keeps as much of the
+    source as possible — same codec family (H.264 stays H.264, HEVC stays
+    HEVC), same pixel format, resolution, fps and container, with the video
+    bitrate capped at 90 % of the source's and audio never above its rate, so
+    a shorter clip is always a smaller file. Slower than a keyframe cut.
+  Both buttons explain this in their tooltips.
+
+## v1.0.4 — 2026-11-29
+
+### Added
+- **Right-click on the timeline** deletes the segment between the closest
+  markers; right-click on a red (skipped) segment restores it. The Delete-region
+  button tooltip says so.
+- **Window size and screen position are remembered** through the OS settings
+  store (Windows registry / macOS plist / `~/.config` ini) — nothing is written
+  next to the executable.
+
 ## v1.0.3 — 2026-11-29
 
 ### Changed

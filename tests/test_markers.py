@@ -535,3 +535,85 @@ def test_gpu_detect_guard_and_cpu_fallback(qtbot, model, wf, monkeypatch):
     win.start_gpu_detect()                  # second call is a no-op
     qtbot.waitUntil(lambda: bool(started), timeout=5000)
     assert len(started) == 1
+
+
+def test_right_click_deletes_and_restores_region(qtbot, model, wf):
+    """RMB on the timeline deletes the span between the closest markers; RMB
+    on the red region brings it back (owner 2026-11-29)."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 520)
+    win.load(model, wf)
+    win.show()
+    win._set_marker_at(100)
+    win._set_marker_at(300)
+    w = win.wave
+    x = int(w.time_to_x(model.frame_to_seconds(200)))
+    QTest.mouseClick(w, Qt.RightButton, Qt.NoModifier, QPoint(x, 120))
+    assert [(r.start, r.end, r.deleted) for r in model.regions] == [(100, 300, True)]
+    QTest.mouseClick(w, Qt.RightButton, Qt.NoModifier, QPoint(x, 120))
+    assert model.regions == [], "right-click on a deleted region must restore it"
+
+
+def test_delete_button_tooltip_mentions_right_click(qtbot, model, wf):
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    assert "right-click" in win.btn_del_segment.toolTip().lower()
+
+
+def test_window_geometry_is_remembered(qtbot, model, wf):
+    """Size/position persist through the OS settings store, not a file next to
+    the exe (owner 2026-11-29)."""
+    from app.ui.mainwindow import _settings
+    _settings().remove("geometry")
+    first = MainWindow()
+    qtbot.addWidget(first)
+    first.resize(820, 560)
+    first.show()
+    first.close()
+    second = MainWindow()
+    qtbot.addWidget(second)
+    # the window manager may clamp the width; the height proves the geometry
+    # round-trip through QSettings
+    assert second.height() == 560, (second.width(), second.height())
+    _settings().remove("geometry")
+
+
+def test_keyframe_cut_preview_points(qtbot, model, wf):
+    """Pink triangles mark where a keyframe cut will actually start: the
+    keyframe at/just before each kept range (owner 2026-11-29)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    win._keyframes = [0.0, 2.0, 4.0, 6.0, 8.0]
+    model.add_region(120, 180)          # kept ranges start at 0 and 180
+    win.refresh_cut_preview()
+    # range 2 starts at frame 180 = 7.2 s -> keyframe at or before = 6.0 s
+    assert win.wave._cut_points == [6.0]
+
+
+def test_gpu_selector_is_readable(qtbot, model, wf):
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    assert win.gpu_selector.minimumWidth() >= 240
+
+
+def test_keyframe_preview_ranges_and_play_buttons(qtbot, model, wf):
+    """Two play modes: precise (Space) and a keyframe preview that starts each
+    kept segment at the preceding keyframe (owner 2026-11-29)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    model.add_region(120, 180)              # kept: [0,120) and [180,500)
+    win._keyframes = [0.0, 2.0, 4.0, 6.0, 8.0]
+    ranges = win._keyframe_ranges()
+    assert ranges is not None
+    # second segment starts at frame 180 = 7.2 s -> keyframe 6.0 s = frame 150
+    assert ranges[1] == (150, 500)
+    assert win.btn_play_kf is not None
+    assert "keyframe" in win.btn_play_kf.toolTip().lower()
+    assert "precision" in win.btn_play.toolTip().lower()

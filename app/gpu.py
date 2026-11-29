@@ -29,6 +29,44 @@ ENCODERS = {
 }
 
 
+# same family, one entry per vendor — used to keep the SOURCE codec when the
+# user's GPU pick belongs to the same vendor but another codec generation
+_FAMILY = {
+    "libx264": {"h264": "libx264", "hevc": "libx265"},
+    "x265": {"h264": "libx264", "hevc": "libx265"},
+    "nvenc": {"h264": "h264_nvenc", "hevc": "hevc_nvenc",
+              "av1": "av1_nvenc"},
+    "qsv": {"h264": "h264_qsv", "hevc": "hevc_qsv", "av1": "av1_qsv"},
+    "amf": {"h264": "h264_amf", "hevc": "hevc_amf", "av1": "av1_amf"},
+    "vt": {"h264": "h264_videotoolbox", "hevc": "hevc_videotoolbox"},
+}
+
+
+def encoder_for_source(encoder: str, source_codec: str | None) -> str:
+    """Codec name that matches the SOURCE codec family when the chosen encoder
+    supports it (owner 2026-11-29: "keep as many settings of original file as
+    possible") — e.g. an HEVC source with the NVIDIA pick encodes HEVC."""
+    codec = (source_codec or "").lower()
+    if codec in ("hevc", "h265"):
+        fam = _FAMILY.get(encoder, {}).get("hevc")
+    elif codec == "av1":
+        fam = _FAMILY.get(encoder, {}).get("av1")
+    else:
+        fam = _FAMILY.get(encoder, {}).get("h264")
+    return fam or ENCODERS.get(encoder, ("libx264", []))[0]
+
+
+def bitrate_args(codec: str, target_kbps: int) -> list[str]:
+    """Rate-capped args: the output can never grow beyond the source bitrate,
+    which — with a shorter duration — guarantees a smaller file."""
+    k = max(400, int(target_kbps))
+    return ["-b:v", f"{k}k", "-maxrate", f"{int(k * 1.15)}k",
+            "-bufsize", f"{int(k * 2)}k",
+            "-preset", "medium"] if codec in ("libx264", "libx265") else \
+           ["-b:v", f"{k}k", "-maxrate", f"{int(k * 1.15)}k",
+            "-bufsize", f"{int(k * 2)}k"]
+
+
 def encoder_args(encoder: str, gpu_index: int | None = None):
     """(codec, extra args) + per-device selection args (PLAN §6.4)."""
     if encoder not in ENCODERS:

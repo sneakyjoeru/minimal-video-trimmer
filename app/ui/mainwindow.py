@@ -18,6 +18,13 @@ from .previewview import PreviewView
 from .waveformwidget import WaveformWidget
 
 
+def _settings():
+    """Native settings store (Windows registry, macOS plist, ~/.config ini) —
+    no file is written next to the executable (owner 2026-11-29)."""
+    from PySide6.QtCore import QSettings
+    return QSettings("live.sneakyjoe", "MinimalVideoTrimmer")
+
+
 class MainWindow(QWidget):
     # worker threads (waveform analysis, GPU probing) report back through
     # queued signals so nothing blocks the GUI thread (owner report 2026-11-28:
@@ -33,6 +40,8 @@ class MainWindow(QWidget):
         self._marker_dragging = False
         self._gpu_started = False          # GPU probing starts with the window
         self._playing = False
+        self._keyframes: list[float] = []   # keyframe times, for the cut preview
+        self._kf_result = None
         self._enc_cancel = False       # cancel requested mid-encode
         self._encoding = False         # an encode is in flight (guard vs re-entrancy)
         self._audio_obj: AudioTrack | None = None   # built on first playback
@@ -53,15 +62,25 @@ class MainWindow(QWidget):
         self.btn_undo = QPushButton("Undo")
         self.btn_undo.setObjectName("btn_undo")
         self.btn_undo.setEnabled(False)
-        self.btn_finalize = QPushButton("Finalize")
+        self.btn_finalize = QPushButton("Keyframe cut")
         self.btn_finalize.setObjectName("btn_finalize")
         self.btn_finalize.setEnabled(False)
+        self.btn_precise = QPushButton("Precision cut")
+        self.btn_precise.setObjectName("btn_precise")
+        self.btn_precise.setEnabled(False)
         self.btn_play = QPushButton()
+        self.btn_play_kf = QPushButton()
+        self.btn_play_kf.setObjectName("btn_play_kf")
         self.btn_play.setObjectName("btn_play")
         self.btn_play.setFixedWidth(44)
+        self.btn_play_kf.setFixedWidth(44)
         self.btn_play.setEnabled(False)
         self.gpu_selector = QComboBox()
         self.gpu_selector.setObjectName("gpu_selector")
+        self.gpu_selector.setMinimumWidth(280)      # device names were cut off
+        self.gpu_selector.setMinimumHeight(28)
+        self.gpu_selector.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
 
         # bar sits ON TOP of the timeline, next to the markers it acts on
         self._set_transport(False)
@@ -75,15 +94,18 @@ class MainWindow(QWidget):
         # treat Space as "click the focused button" and arrows as focus moves
         # (owner 2026-11-29: Space set a marker, arrows switched buttons)
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
-                  self.btn_undo, self.btn_play, self.btn_finalize):
+                  self.btn_undo, self.btn_play, self.btn_play_kf,
+                  self.btn_finalize, self.btn_precise):
             b.setFocusPolicy(Qt.NoFocus)
         self.preview.btn_add.setFocusPolicy(Qt.NoFocus)
         buttons = QHBoxLayout()
         buttons.addWidget(self.btn_play)
+        buttons.addWidget(self.btn_play_kf)
         buttons.addStretch(1)
         buttons.addWidget(QLabel("GPU:"))
         buttons.addWidget(self.gpu_selector)
-        buttons.addWidget(self.btn_finalize)     # Finalize right of the GPU
+        buttons.addWidget(self.btn_finalize)     # keyframe cut (instant)
+        buttons.addWidget(self.btn_precise)      # precision cut (re-encode)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.preview, 3)
@@ -93,26 +115,45 @@ class MainWindow(QWidget):
 
         self.btn_marker.setToolTip("Set marker at the playhead  (X / S / I)")
         self.btn_del_segment.setToolTip(
-            "Skip the span between the closest left and right markers")
+            "Skip the span between the closest left and right markers "
+            "…or just right-click that region on the timeline")
         self.btn_restore.setToolTip(
             "Restore that span for playback and the final cut")
         self.btn_undo.setToolTip("Undo the last timeline change  (Ctrl+Z)")
-        self.btn_play.setToolTip("Play / pause  (Space)")
+        self.btn_play.setToolTip(
+            "Play / pause as a PRECISION cut will do it — frame-accurate  (Space)")
+        self.btn_play_kf.setToolTip(
+            "Play as a KEYFRAME cut will do it — each kept segment starts at the "
+            "keyframe before the cut, so you hear/see what the instant cut keeps")
+        self.btn_play_kf.clicked.connect(self._on_play_keyframe)
         self.wave.marker_add_requested.connect(self._set_marker_at)
-        self.btn_finalize.setToolTip("Write <name>.trim.<ext> with the selected encoder")
+        self.btn_finalize.setToolTip(
+            "Keyframe cut (instant): stream copy, no re-encode — every stream "
+            "keeps the source parameters. Cuts snap to the nearest keyframe "
+            "(the previous I-frame), so a fraction of a second can shift.")
+        self.btn_precise.setToolTip(
+            "Precision cut: re-encodes the video with the selected encoder and "
+            "every audio track to AAC 256k, so cuts land exactly on the marked "
+            "frame. Slower and it changes the source's encoding parameters; "
+            "use the keyframe cut when speed and untouched quality matter.")
         self.wave.setToolTip(
             "Click/drag to seek · wheel to zoom · drag left/right to pan")
         self.setFocusPolicy(Qt.StrongFocus)
+        geo = _settings().value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
         self.wave.seek_requested.connect(self._on_seek)
         self.wave.marker_close_requested.connect(self._on_marker_close)
         self.wave.marker_moved.connect(self._on_marker_moved)
         self.wave.markers_settled.connect(self._on_markers_settled)
+        self.wave.region_right_clicked.connect(self._on_region_right_click)
         self.btn_marker.clicked.connect(self._on_set_marker)
         self.btn_del_segment.clicked.connect(self._on_delete_segment)
         self.btn_restore.clicked.connect(self._on_restore_region)
         self.btn_undo.clicked.connect(self.undo)
         self.btn_play.clicked.connect(self._on_play)
         self.btn_finalize.clicked.connect(self._on_finalize)
+        self.btn_precise.clicked.connect(self._on_precise)
         self._engine = None                      # PlaybackEngine, step 6
         self._scrub_timer = None                 # 60 ms scrub debounce (PLAN §2)
         self._scrub_frame = 0
@@ -165,6 +206,51 @@ class MainWindow(QWidget):
                                       GpuOption("libx264", "CPU (libx264)", None))
         idx = self.gpu_selector.findText(label)
         self.gpu_selector.setCurrentIndex(max(0, idx))
+
+    def start_keyframe_scan(self, path: str):
+        """Keyframe times power the pink cut markers; scanned in the background
+        (no cross-thread signals — the GUI timer picks the result up)."""
+        import threading
+        self._keyframes = []
+        self._kf_result = None
+
+        def work():
+            try:
+                from ..keyframes import load_keyframe_seconds
+                self._kf_result = load_keyframe_seconds(path)
+            except Exception:                      # noqa: BLE001
+                self._kf_result = []
+        threading.Thread(target=work, daemon=True).start()
+        self._kf_timer = QTimer(self)
+        self._kf_timer.setInterval(200)
+        self._kf_timer.timeout.connect(self._kf_poll)
+        self._kf_timer.start()
+
+    def _kf_poll(self):
+        if self._kf_result is None:
+            return
+        self._kf_timer.stop()
+        self._keyframes = self._kf_result or []
+        self.refresh_cut_preview()
+
+    def refresh_cut_preview(self):
+        """Where a keyframe cut starts: the keyframe at/just before each kept
+        range (ffmpeg's copy behaviour)."""
+        if self._model is None or self.wave is None:
+            return
+        if not self._keyframes:
+            self.wave.set_cut_preview([])
+            return
+        pts = []
+        for s, _e in self._model.kept_ranges():
+            if s <= 0:
+                continue
+            t = float(self._model.frame_to_seconds(s))
+            snap = max((k for k in self._keyframes if k <= t + 1e-6),
+                       default=None)
+            if snap is not None:
+                pts.append(snap)
+        self.wave.set_cut_preview(pts)
 
     def start_waveform(self, path: str):
         """Analyse audio in the background and draw it as it arrives."""
@@ -242,8 +328,9 @@ class MainWindow(QWidget):
         self._media_info = info
         self.setWindowTitle(f"Minimal Video Trimmer — {os.path.basename(path)}")
         self.load(model)
-        self.start_waveform(path)   # (keyframe scan removed: it delayed opening)
+        self.start_waveform(path)
         self.start_gpu_detect()     # background, after the UI + file are up
+        self.start_keyframe_scan(path)   # feeds the keyframe-cut preview
         self.show_frame(0)
         return model
 
@@ -303,6 +390,66 @@ class MainWindow(QWidget):
         p.end()
         return QIcon(pm)
 
+    @staticmethod
+    def _status_icon(kind: str) -> "QIcon":
+        """Hourglass while a cut runs, green tick for 3 s after it finishes —
+        drawn with QPainter so no font glyph is involved (owner 2026-11-29)."""
+        from PySide6.QtCore import Qt as _Qt
+        from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+
+        pm = QPixmap(22, 22)
+        pm.fill(_Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        if kind == "busy":
+            pen = QPen(QColor(250, 204, 21), 2)
+            p.setPen(pen)
+            p.drawLine(6, 4, 16, 4)
+            p.drawLine(6, 18, 16, 18)
+            p.drawLine(7, 5, 15, 11)
+            p.drawLine(15, 5, 7, 11)
+            p.drawLine(7, 17, 15, 11)
+            p.drawLine(15, 17, 7, 11)
+        else:
+            pen = QPen(QColor(60, 200, 90), 3)
+            p.setPen(pen)
+            p.drawLine(4, 11, 9, 17)
+            p.drawLine(9, 17, 18, 6)
+        p.end()
+        return QIcon(pm)
+
+    def _mark_busy(self, btn, label: str):
+        self._busy_button = btn
+        self._busy_label = label
+        btn.setIcon(self._status_icon("busy"))
+        btn.setText("Working… (click to cancel)")
+        # keep the running button clickable: a click requests the cancel
+        other = self.btn_precise if btn is self.btn_finalize else self.btn_finalize
+        other.setEnabled(False)
+
+    def _mark_done(self, ok: bool = True):
+        btn = getattr(self, "_busy_button", None)
+        if btn is None:
+            return
+        if ok:
+            btn.setIcon(self._status_icon("done"))
+            btn.setText("Done")
+        else:
+            btn.setIcon(QIcon())
+            btn.setText(getattr(self, "_busy_label", "Finalize"))
+        self._busy_button = None
+        self._sync_buttons()
+        QTimer.singleShot(3000, self._reset_busy_buttons)
+
+    def _reset_busy_buttons(self):
+        if getattr(self, "_busy_button", None) is not None:
+            return
+        self.btn_finalize.setIcon(QIcon())
+        self.btn_finalize.setText("Keyframe cut")
+        self.btn_precise.setIcon(QIcon())
+        self.btn_precise.setText("Precision cut")
+        self._sync_buttons()
+
     def _set_transport(self, playing: bool):
         self._playing = playing
         self.btn_play.setIcon(self._transport_icon(playing))
@@ -353,6 +500,39 @@ class MainWindow(QWidget):
         self.show_frame(0)
 
     # --- playback (PLAN step 6 engine) ------------------------------------------
+    def _keyframe_ranges(self):
+        """kept ranges expanded back to the keyframe a stream copy starts at."""
+        if self._model is None or not self._keyframes:
+            return None
+        fps = float(self._model.fps)
+        out = []
+        for s, e in self._model.kept_ranges():
+            t = float(self._model.frame_to_seconds(s))
+            kf = max((k for k in self._keyframes if k <= t + 1e-6), default=None)
+            start = s if kf is None else min(s, int(round(kf * fps)))
+            out.append((start, e))
+        return out
+
+    def _on_play_keyframe(self):
+        """Preview the keyframe cut: segments begin at the preceding keyframe."""
+        ranges = self._keyframe_ranges()
+        if not ranges or self._model is None or not self._wf or not self._wf.path:
+            return
+        if self._engine is not None:
+            self._engine.stop()
+            self._engine = None
+        from ..playback import PlaybackEngine
+        from ..probe import probe as _probe
+        info = _probe(self._wf.path)
+        w = max(2, round(self.PREVIEW_H * info.width / max(1, info.height) / 2) * 2)
+        self._engine = PlaybackEngine(self._wf.path, self._model, width=w,
+                                      height=self.PREVIEW_H, ranges=ranges)
+        self._engine.playhead.connect(self._on_engine_playhead)
+        self._engine.play(ranges[0][0])
+        self.audio.load(self._wf.path)
+        self.audio.play_at(self._frame_ms(ranges[0][0]))
+        self._set_transport(True)
+
     def _on_play(self):
         if self._model is None:
             return
@@ -444,16 +624,27 @@ class MainWindow(QWidget):
         except (OSError, RuntimeError):     # ffmpeg missing/failed — never
             self.preview.set_message(f"frame {frame}")   # swallow test failures
 
+    def _on_precise(self):
+        """Precision cut: frame-accurate, re-encodes with the selected encoder."""
+        self._run_finalize(precise=True)
+
     def _on_finalize(self):
-        """Write <name>.trim.<ext> (PLAN §5) with the selected encoder."""
+        """Keyframe cut: instant stream copy, source parameters untouched."""
+        self._run_finalize(precise=False)
+
+    def _run_finalize(self, precise: bool = False):
+        """Write <name>.trim.<ext> (PLAN §5) with a visible busy/done state."""
+        btn = self.btn_precise if precise else self.btn_finalize
+        label = "Precision cut" if precise else "Keyframe cut"
+        self._mark_busy(btn, label)
         if self._model is None:
             return
         if self._encoding:
-            # PLAN §5 cancel IS reachable (closing verification caught the
-            # re-entrancy: an in-flight encode must set the cancel flag, not
-            # start a second finalize on the same .part)
+            # PLAN §5 cancel IS reachable: an in-flight cut must set the cancel
+            # flag, never start a second run on the same .part
             self._enc_cancel = True
-            self.btn_finalize.setText("Cancelling…")
+            if getattr(self, "_busy_button", None) is not None:
+                self._busy_button.setText("Cancelling…")
             return
         self._enc_cancel = False
         from ..finalize import FinalizeError, finalize
@@ -481,23 +672,30 @@ class MainWindow(QWidget):
         try:
             out = finalize(self._wf.path, info, kept, encoder=key,
                            gpu_index=idx, progress=_prog,
-                           cancel=lambda: self._enc_cancel)
+                           cancel=lambda: self._enc_cancel, precise=precise)
             self.setWindowTitle(f"Minimal Video Trimmer — done: {out}")
+            self._mark_done(True)
         except FinalizeError as e:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Finalize", str(e))
         finally:
             poll.stop()
             self._encoding = False
-            self.btn_finalize.setText("Finalize")
+            btn.setText(label)
             self._enc_cancel = False
             self._sync_buttons()
 
 
     def _sync_buttons(self):
-        self.btn_finalize.setEnabled(bool(self._model and self._model.regions))
+        on = bool(self._model and self._model.regions)
+        self.btn_finalize.setEnabled(on)
+        self.btn_precise.setEnabled(on)
 
     # --- marker buttons (PLAN step 4: two-marker region flow) ------------------
+    def closeEvent(self, ev):
+        _settings().setValue("geometry", self.saveGeometry())
+        super().closeEvent(ev)
+
     def keyPressEvent(self, ev):
         """PLAN §8 borrowed hotkeys: I/O markers, Del removes the region under
         the playhead, Space plays/stops (review #6: these had no handler)."""
@@ -668,6 +866,30 @@ class MainWindow(QWidget):
         self.wave.set_markers(self._markers)
         self.wave.update()
 
+    def _on_region_right_click(self, frame: int):
+        """Right-click on the timeline: a skipped (red) region comes back, any
+        other spot deletes the span between the closest markers there."""
+        if self._model is None:
+            return
+        hit = next((r for r in self._model.regions
+                    if r.deleted and r.start <= frame < r.end), None)
+        if hit is not None:
+            self._snapshot()
+            # a region exists only to mark a skipped span: restoring drops it
+            self._model.set_span_deleted(hit.start, hit.end, deleted=False)
+            self._sync_buttons()
+            self.refresh_cut_preview()
+            self.wave.update()
+            return
+        span = self._nearest_marker_span(frame)
+        if span is None:
+            return
+        self._snapshot()
+        self._model.set_span_deleted(*span, deleted=True)
+        self._sync_buttons()
+        self.refresh_cut_preview()
+        self.wave.update()
+
     def _on_restore_region(self):
         """Restore acts ONLY on the span between the closest left and right
         markers (owner 2026-11-29): it returns that segment to playback and
@@ -681,6 +903,7 @@ class MainWindow(QWidget):
         self._snapshot()
         self._model.set_span_deleted(*span, deleted=False)
         self._sync_buttons()
+        self.refresh_cut_preview()
         self.wave.update()
 
     def _on_delete_segment(self):
@@ -695,4 +918,5 @@ class MainWindow(QWidget):
         self._snapshot()
         self._model.set_span_deleted(*span, deleted=True)
         self._sync_buttons()
+        self.refresh_cut_preview()
         self.wave.update()
