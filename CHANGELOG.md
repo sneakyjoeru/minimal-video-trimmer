@@ -2,6 +2,22 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.2 — 2026-11-29
+
+### Changed
+- **GPU detection starts with the window** and keeps running in the background
+  while you work; the encoder selector shows `CPU (libx264)` until the probes
+  finish, and opening a file never starts a second round.
+- **Faster start-up.** The window is built and shown before anything else: the
+  QtMultimedia import and the audio player are created on first playback, and
+  the ffmpeg/ffprobe check runs after the window is up (a dialog appears only
+  if something is actually missing).
+
+### Fixed
+- Worker results (GPU list, streamed waveform) reach the GUI through timers
+  instead of cross-thread signals — a queued slot on a window being closed
+  could take the process down with an access violation.
+
 ## v1.0.1 — 2026-11-29
 
 ### Changed
