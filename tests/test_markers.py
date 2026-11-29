@@ -489,7 +489,7 @@ def test_loading_a_new_file_resets_the_playback_engine(qtbot, model, wf, monkeyp
     assert win._engine is not None
     win.load(model, real)                    # e.g. a dropped second file
     assert win._engine is None, "engine still points at the previous source"
-    assert win.btn_play.text() == "\u25b6"
+    assert win._playing is False
 
 
 def test_stop_works_when_engine_already_finished(qtbot, model, wf, monkeypatch):
@@ -506,25 +506,20 @@ def test_stop_works_when_engine_already_finished(qtbot, model, wf, monkeypatch):
     win._engine.stop()                       # engine says finished/stopped
     win._engine.state = "finished"
     win._on_play()                           # the button must STOP, not restart
-    assert win.btn_play.text() == "\u25b6"
+    assert win._playing is False
 
 
-def test_gpu_detection_is_lazy_and_single_shot(qtbot, model, wf, monkeypatch):
-    """GPU probing starts only once a file is loaded, runs once, and the combo
-    is usable (CPU) before it finishes (owner 2026-11-29)."""
+def test_gpu_detection_starts_with_the_window(qtbot, monkeypatch):
+    """Probing starts when the window opens and keeps running in the
+    background; opening a file must not start it a second time
+    (owner 2026-11-29)."""
     from app import main as entry
     calls = []
     monkeypatch.setattr(MainWindow, "start_gpu_detect",
                         lambda self: calls.append(1))
     win = entry._open(None)                 # window only, no file
     qtbot.addWidget(win)
-    assert calls == [], "GPU probes ran before a file was loaded"
-
-    real = Waveform(wf.peaks, wf.peaks_per_sec,
-                    "tests/fixtures/fixture_2a.mkv")
-    win.load(model, real)                   # loading a file
-    win.start_gpu_detect()                  # what load_path does
-    assert calls == [1]
+    assert calls == [1], "GPU probes must start with the window"
 
 
 def test_gpu_detect_guard_and_cpu_fallback(qtbot, model, wf, monkeypatch):

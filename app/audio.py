@@ -11,11 +11,21 @@ from __future__ import annotations
 
 from PySide6.QtCore import QUrl
 
-try:                                   # pragma: no cover - platform dependent
-    from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-except Exception:                      # no console here; silence is fine
-    QAudioOutput = None                # type: ignore[assignment]
-    QMediaPlayer = None                # type: ignore[assignment]
+_QT: tuple | None = None
+
+
+def _qt():
+    """Import QtMultimedia lazily: loading the multimedia backend at start-up
+    cost ~1 s of window-show latency for a feature nobody uses until Play
+    (owner 2026-11-29: "I'd like it instantly")."""
+    global _QT
+    if _QT is None:
+        try:                           # pragma: no cover - platform dependent
+            from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+            _QT = (QMediaPlayer, QAudioOutput)
+        except Exception:              # no backend: silence is fine
+            _QT = (None, None)
+    return _QT
 
 SYNC_TOLERANCE_MS = 800      # reseek only on real drift (was 400: too eager)
 SYNC_MIN_INTERVAL_S = 1.5    # and at most once per 1.5 s
@@ -29,6 +39,13 @@ class AudioTrack:
         self._path = ""
         self._last_sync = 0.0
         self._started_at = 0.0
+        self._tried = False
+
+    def _ensure(self):
+        if self._tried:
+            return
+        self._tried = True
+        QMediaPlayer, QAudioOutput = _qt()
         if QMediaPlayer is None or QAudioOutput is None:
             return
         try:
@@ -41,15 +58,18 @@ class AudioTrack:
 
     @property
     def available(self) -> bool:
+        self._ensure()
         return self._player is not None
 
     def load(self, path: str) -> None:
+        self._ensure()
         if not self.available or not path or path == self._path:
             return
         self._path = path
         self._player.setSource(QUrl.fromLocalFile(path))
 
     def play_at(self, ms: float) -> None:
+        self._ensure()
         if not self.available:
             return
         import time
@@ -61,6 +81,7 @@ class AudioTrack:
             pass
 
     def sync(self, ms: float) -> None:
+        self._ensure()
         """Keep audio aligned with the presented frame — throttled.
 
         A QMediaPlayer.setPosition() on a freshly loaded (often network) file
@@ -86,7 +107,7 @@ class AudioTrack:
             pass
 
     def stop(self) -> None:
-        if not self.available:
+        if not self._tried or self._player is None:
             return
         try:
             self._player.stop()

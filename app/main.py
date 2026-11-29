@@ -86,9 +86,8 @@ def main(argv: list[str] | None = None) -> int:
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
 
-    # --- production contract: ffmpeg + ffprobe in PATH ------------------------
-    missing, report = _probe_tools()
     if "--selftest" in argv:
+        missing = []            # selftest is not a user session
         try:
             from app import model, probe, waveform, preview, playback, gpu, finalize  # noqa
             from app.ui import mainwindow  # noqa
@@ -99,23 +98,52 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as e:
             print(f"selftest FAILED: {e}")
             return 2
-    if missing:
-        where = _write_report(report)
-        detail = f"\n\nDiagnostics: {where}" if where else ""
-        QMessageBox.critical(
-            None, "Minimal Video Trimmer",
-            f"{'/'.join(missing)} not found.\n\n" + _hint() + "\n\n"
-            "Searched PATH, this app's own folder and the usual ffmpeg install "
-            "dirs. Fastest fix: put ffmpeg.exe and ffprobe.exe next to "
-            "video-trimmer.exe." + detail,
-        )
-        return 3
+
     # first positional arg is the video path (argv here is sys.argv[1:],
     # review #3 off-by-one fix 2026-11-27: `video-trimmer file.mkv` must open)
     path = argv[0] if argv and not argv[0].startswith("--") else None
     win = _open(path)
     win.show()
+    # ffmpeg check runs AFTER the window is on screen, in a thread: the
+    # startup path must not wait on PATH scans (owner 2026-11-29: "I'd like it
+    # instantly as it's not a large thing to load initially")
+    _check_tools_async(win)
     return app.exec()
+
+
+def _check_tools_async(win) -> None:
+    """Resolve ffmpeg/ffprobe off the start-up path; complain if missing."""
+    import threading
+
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QMessageBox
+
+    class _Boot(QObject):
+        missing = Signal(str)
+
+    boot = _Boot()
+
+    def show_missing(report: str) -> None:
+        missing, _rep = _probe_tools()      # cheap: already resolved/cached dirs
+        where = _write_report(report)
+        detail = f"\n\nDiagnostics: {where}" if where else ""
+        QMessageBox.critical(
+            win, "Minimal Video Trimmer",
+            f"{'/'.join(missing) or 'ffmpeg/ffprobe'} not found.\n\n"
+            + _hint() + "\n\nSearched PATH, this app's own folder and the "
+            "usual ffmpeg install dirs. Fastest fix: put ffmpeg.exe and "
+            "ffprobe.exe next to minimal-video-trimmer.exe." + detail,
+        )
+
+    boot.missing.connect(show_missing)
+
+    def work():
+        missing, report = _probe_tools()
+        if missing:
+            boot.missing.emit(report)
+
+    win._tools_boot = boot                    # keep the signal object alive
+    threading.Thread(target=work, daemon=True).start()
 
 
 def _open(path: str | None):
@@ -129,7 +157,11 @@ def _open(path: str | None):
     from app.ui.mainwindow import MainWindow
 
     win = MainWindow()
-    win.show()                       # UI first: no modal dialog, no probes
+    win.show()                       # UI first: no modal dialog
+    # GPU probing starts with the window and keeps running in the background —
+    # the UI never waits for it and the selector offers CPU meanwhile
+    # (owner 2026-11-29)
+    win.start_gpu_detect()
     if path:                         # argv path (or file association) only
         win.load_path(path)
     return win

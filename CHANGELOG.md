@@ -2,6 +2,21 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.3 — 2026-11-29
+
+### Changed
+- **Finalize no longer re-encodes.** The trim + concatenation runs as a stream
+  copy (concat list with `inpoint`/`outpoint`, `-c copy`): codec, resolution,
+  fps, bitrate and every audio track come out exactly as they went in, and a
+  10-second trim of a 20-second file is roughly half the size instead of
+  near-original. A whole-file trim is a byte-identical copy. CPU stays near
+  zero while finalizing.
+  Trade-off of a lossless cut: cut points land on the nearest preceding
+  keyframe, so a fraction of a second around a cut can shift; the filtered
+  encoder path remains only as a fallback for sources ffmpeg cannot copy.
+- **Play/pause button redrawn with QPainter** (a triangle / two bars) instead of
+  font glyphs, which rendered inconsistently and looked broken.
+
 ## v1.0.2 — 2026-11-29
 
 ### Changed

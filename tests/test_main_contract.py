@@ -61,16 +61,24 @@ def test_finalize_cancel_kills_running_encode(monkeypatch, tmp_path):
 
     class FakeInfo:
         fps = Fraction(25, 1)
+        duration_frames = 500
         audio_tracks = [{"sample_rate": 44100}]
     src = str(tmp_path / "clip.mkv")
     open(src, "w").write("x")
     state = {"polls": 0, "cancels": 0}
 
     class FakePopen:
+        stdout = None          # -progress pipe is optional for the fake
+
         def __init__(self, argv, **kw):
             self.argv = argv
-            if kw.get("stderr") is not None:
-                kw["stderr"].close()        # finalize hands us the errf file
+            errf = kw.get("stderr")
+            if errf not in (None, -1, -2, -3):
+                try:
+                    errf.close()            # finalize hands us the errf file
+                except Exception:           # noqa: BLE001
+                    pass
+            self.returncode = 0
 
         def poll(self):
             state["polls"] += 1

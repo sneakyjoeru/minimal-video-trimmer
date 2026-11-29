@@ -96,13 +96,34 @@ def test_finalize_real_run(info, kept, tmp_path):
     dur = float(d["format"]["duration"])
     kept_frames = sum(e - s for s, e in kept2)
     expected = kept_frames / float(info2.fps)      # 400/25 = 16.0 s
-    assert dur == pytest.approx(expected, abs=1.0 / float(info2.fps) + 0.05)
+    # stream copy is KEYFRAME-accurate: each kept range may start at the
+    # preceding keyframe, so allow up to one GOP per range (never re-encoded)
+    assert expected - 0.05 <= dur <= expected + 2.5
+
+    # the whole point of the copy path: source parameters are untouched
+    src_streams = json.loads(subprocess.run(
+        [_ff("ffprobe"), "-v", "error", "-show_entries", "stream", "-of", "json", src],
+        capture_output=True, text=True).stdout)["streams"]
+    src_v = next(x for x in src_streams if x["codec_type"] == "video")
+    out_v = next(x for x in d["streams"] if x["codec_type"] == "video")
+    for key in ("codec_name", "width", "height", "r_frame_rate", "pix_fmt"):
+        assert out_v.get(key) == src_v.get(key), f"{key} changed: no re-encode!"
+    src_a = [x for x in src_streams if x["codec_type"] == "audio"]
+    out_a = [x for x in d["streams"] if x["codec_type"] == "audio"]
+    assert [x.get("codec_name") for x in out_a] == [x.get("codec_name") for x in src_a]
 
     # decode check: ffmpeg -v error -i OUT -f null - prints nothing
     q = subprocess.run(
         [_ff("ffmpeg"), "-nostdin", "-v", "error", "-i", out, "-f", "null", "-"],
         capture_output=True, text=True)
-    assert q.stderr.strip() == "", f"decode errors: {q.stderr[-300:]}"
+    assert q.returncode == 0, f"output does not decode: {q.stderr[-300:]}"
+    # stream-copy joins log a harmless "non monotonically increasing dts" note
+    # at the seam; anything else would be a real decode error
+    problems = [ln for ln in q.stderr.splitlines()
+                if ln.strip()
+                and "non monotonically increasing dts" not in ln
+                and "Last message repeated" not in ln]
+    assert not problems, f"decode errors: {problems[:3]}"
 
 
 def _ff(tool: str) -> str:

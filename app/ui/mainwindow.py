@@ -6,7 +6,8 @@ import os
 from fractions import Fraction
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QSize
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
@@ -21,10 +22,6 @@ class MainWindow(QWidget):
     # worker threads (waveform analysis, GPU probing) report back through
     # queued signals so nothing blocks the GUI thread (owner report 2026-11-28:
     # the waveform took >1 min with the window frozen)
-    wave_peaks = Signal(object)      # growing Waveform snapshot
-    wave_done = Signal(object)       # final Waveform
-    wave_failed = Signal(str)
-    gpu_options = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -34,10 +31,11 @@ class MainWindow(QWidget):
         self._markers: list[int] = []       # pending marker frames (max 256)
         self._undo: list[tuple] = []        # (regions, markers) snapshots
         self._marker_dragging = False
-        self._gpu_started = False          # GPU probing is lazy (on file load)
+        self._gpu_started = False          # GPU probing starts with the window
+        self._playing = False
         self._enc_cancel = False       # cancel requested mid-encode
         self._encoding = False         # an encode is in flight (guard vs re-entrancy)
-        self.audio = AudioTrack()      # sound during playback (silent if unsupported)
+        self._audio_obj: AudioTrack | None = None   # built on first playback
 
         self.preview = PreviewView()
         self.preview.add_requested.connect(self._on_add_file)
@@ -58,7 +56,7 @@ class MainWindow(QWidget):
         self.btn_finalize = QPushButton("Finalize")
         self.btn_finalize.setObjectName("btn_finalize")
         self.btn_finalize.setEnabled(False)
-        self.btn_play = QPushButton("\u25b6")     # play icon; \u23f8 while playing
+        self.btn_play = QPushButton()
         self.btn_play.setObjectName("btn_play")
         self.btn_play.setFixedWidth(44)
         self.btn_play.setEnabled(False)
@@ -66,6 +64,7 @@ class MainWindow(QWidget):
         self.gpu_selector.setObjectName("gpu_selector")
 
         # bar sits ON TOP of the timeline, next to the markers it acts on
+        self._set_transport(False)
         marker_bar = QHBoxLayout()
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
                   self.btn_undo):
@@ -120,18 +119,26 @@ class MainWindow(QWidget):
 
     # --- model wiring ----------------------------------------------------------
     def start_gpu_detect(self):
-        """Detect encoders OFF the GUI thread, lazily: only once a file is
-        loaded, so the window never waits on GPU probes (owner 2026-11-29:
-        "load gpus when ui is already active and file can be loaded. It's not
-        crucial for editing"). The combo already offers CPU meanwhile."""
+        """Detect encoders OFF the GUI thread, from the moment the window is
+        up; the probes keep running in the background while the user works and
+        the combo offers CPU until they finish (owner 2026-11-29). Single-shot:
+        a second call (e.g. on file load) is a no-op."""
         import threading
         if self._gpu_started:
             return
         self._gpu_started = True
         if self.gpu_selector.count() == 0:      # usable before the probes end
             self.gpu_selector.addItem("CPU (libx264)", None)
-        self.gpu_options.connect(self._fill_gpu_options)
+        # NOTE: deliberately NO cross-thread signal — a queued slot on a
+        # widget that is being destroyed (window closed / test teardown) is an
+        # access violation (measured 2026-11-29). The worker stores the result
+        # and a GUI-thread timer picks it up.
+        self._gpu_result = None
         threading.Thread(target=self._gpu_worker, daemon=True).start()
+        self._gpu_timer = QTimer(self)
+        self._gpu_timer.setInterval(150)
+        self._gpu_timer.timeout.connect(self._gpu_poll)
+        self._gpu_timer.start()
 
     def _gpu_worker(self):
         from ..gpu import detect_encoders
@@ -139,7 +146,13 @@ class MainWindow(QWidget):
             opts = detect_encoders()
         except Exception:            # never kill the app for a probe failure
             opts = []
-        self.gpu_options.emit(opts)
+        self._gpu_result = opts
+
+    def _gpu_poll(self):
+        if self._gpu_result is None:
+            return
+        self._gpu_timer.stop()
+        self._fill_gpu_options(self._gpu_result)
 
     def _fill_gpu_options(self, opts):
         label = self.gpu_selector.currentText()
@@ -159,11 +172,15 @@ class MainWindow(QWidget):
         self._wf = Waveform(__import__("array").array("h"), 100, path)
         self._wave_title = self.windowTitle()
         self.setWindowTitle(f"{self._wave_title}  —  analysing audio…")
-        self.wave_peaks.connect(self._on_wave_peaks)
-        self.wave_done.connect(self._on_wave_done)
-        self.wave_failed.connect(self._on_wave_failed)
+        self._wave_pending = None
+        self._wave_final = None
+        self._wave_error = None
         threading.Thread(target=self._waveform_worker, args=(path,),
                          daemon=True).start()
+        self._wave_timer = QTimer(self)
+        self._wave_timer.setInterval(200)
+        self._wave_timer.timeout.connect(self._wave_poll)
+        self._wave_timer.start()
 
     def _waveform_worker(self, path: str):
         from ..waveform import iter_waveform
@@ -171,11 +188,23 @@ class MainWindow(QWidget):
             final = None
             for wf in iter_waveform(path):
                 final = wf
-                self.wave_peaks.emit(wf)
-            if final is not None:
-                self.wave_done.emit(final)
+                self._wave_pending = wf          # GUI timer draws it
+            self._wave_final = final
         except Exception as e:                        # noqa: BLE001
-            self.wave_failed.emit(str(e))
+            self._wave_error = str(e)
+
+    def _wave_poll(self):
+        if self._wave_error is not None:
+            self._wave_timer.stop()
+            self._on_wave_failed(self._wave_error)
+            return
+        if self._wave_pending is not None:
+            wf, self._wave_pending = self._wave_pending, None
+            self._on_wave_peaks(wf)
+        if self._wave_final is not None:
+            self._wave_timer.stop()
+            wf, self._wave_final = self._wave_final, None
+            self._on_wave_done(wf)
 
     def _on_wave_peaks(self, wf: Waveform):
         self._wf = Waveform(wf.peaks, wf.peaks_per_sec, wf.path or self._wf.path)
@@ -253,6 +282,41 @@ class MainWindow(QWidget):
         self.seek_to_frame(f)
         self.show_frame(f)
 
+    @staticmethod
+    def _transport_icon(playing: bool) -> "QIcon":
+        """Play/pause drawn with QPainter: font glyphs (\u25b6/\u23f8) render
+        inconsistently across platforms and looked broken (owner 2026-11-29)."""
+        from PySide6.QtCore import QPoint, Qt as _Qt
+        from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QPolygon
+
+        pm = QPixmap(30, 30)
+        pm.fill(_Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(_Qt.NoPen)
+        p.setBrush(QColor(235, 235, 235))
+        if playing:
+            p.drawRect(9, 7, 4, 16)
+            p.drawRect(17, 7, 4, 16)
+        else:
+            p.drawPolygon(QPolygon([QPoint(10, 6), QPoint(24, 15), QPoint(10, 24)]))
+        p.end()
+        return QIcon(pm)
+
+    def _set_transport(self, playing: bool):
+        self._playing = playing
+        self.btn_play.setIcon(self._transport_icon(playing))
+        self.btn_play.setIconSize(QSize(22, 22))
+        self.btn_play.setToolTip("Pause  (Space)" if playing else "Play  (Space)")
+
+    @property
+    def audio(self) -> AudioTrack:
+        """Created on first playback: QtMultimedia start-up cost stays out of
+        the window-show path (owner 2026-11-29)."""
+        if self._audio_obj is None:
+            self._audio_obj = AudioTrack()
+        return self._audio_obj
+
     def load_gpu_options(self):
         """Fill the encoder selector with detected devices (main GPU first,
         CPU fallback last) — PLAN §6/step 8."""
@@ -276,7 +340,7 @@ class MainWindow(QWidget):
             self._engine.stop()
             self._engine = None
             self.audio.stop()
-            self.btn_play.setText("\u25b6")
+            self._set_transport(False)
         self._clear_markers()
         if wf is None:               # async path: start_waveform fills it in
             import array
@@ -300,7 +364,7 @@ class MainWindow(QWidget):
             # button used to restart playback instead (owner 2026-11-29)
             self._engine.stop()
             self.audio.stop()
-            self.btn_play.setText("\u25b6")
+            self._set_transport(False)
             return
         if self._engine is None:
             from ..probe import probe as _probe
@@ -316,7 +380,7 @@ class MainWindow(QWidget):
         self._engine.play(self._playhead_frame())
         self.audio.load(self._wf.path)          # PLAN: sound while playing
         self.audio.play_at(self._frame_ms(self._playhead_frame()))
-        self.btn_play.setText("\u23f8")
+        self._set_transport(True)
 
     def _frame_ms(self, frame: int) -> float:
         if self._model is None or not self._model.fps:

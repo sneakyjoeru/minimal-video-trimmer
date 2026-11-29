@@ -1,14 +1,20 @@
-"""Finalize: trim + concat into <name>.trim.<ext> with ALL audio tracks (PLAN §5).
+"""Finalize: trim + concat into <name>.trim.<ext> with ALL streams (PLAN §5).
 
-Preferred pass (always frame-exact): one filter_complex with per-kept-segment
-`trim=start_frame:end_frame` on video and per-audio-track
-`atrim=start_sample:end_sample`, each branch reset with PTS-STARTPTS before
-concat, every output stream mapped explicitly. GPU encoder args come from
-app.gpu (PLAN §6); audio is re-encoded AAC 256k (a copy through a filtered
-concat is impossible).
+Default pass is a **stream copy**: every kept range is cut with `-c copy`
+(no re-encode at all — codec, resolution, fps, bitrate and every audio track
+stay exactly as in the source), the parts are joined with the concat demuxer
+`-c copy`, and the result is moved into place atomically. A whole-file trim is
+a plain file copy.
 
-Sample math (PLAN §4): start_sample = round(frame * sample_rate / fps)
-(exact for integer fps/sample_rate pairs used by real media; drift < 1 sample).
+Trade-off of `-c copy`: cuts land on the nearest preceding keyframe (video can
+only start decoding there), and the last partial GOP of a range is dropped —
+the output is keyframe-accurate, never re-encoded (owner requirement
+2026-11-29: "ensure no reencoding is done, final video must match originals
+parameters").
+
+The filter/encoder path (`build_filter_graph` + `build_command`) remains as the
+fallback for sources ffmpeg refuses to stream-copy, and is what the GPU
+selector feeds.
 """
 from __future__ import annotations
 
@@ -69,6 +75,32 @@ def build_filter_graph(info: MediaInfo, kept: list[tuple[int, int]]) -> str:
     return ";".join(parts)
 
 
+def build_copy_list(src: str, kept: list[tuple[int, int]], fps: Fraction,
+                    path: str) -> str:
+    """ffmpeg concat list with inpoint/outpoint per kept range.
+
+    This is the lossless-cut recipe: one ffmpeg run, `-c copy`, cut points
+    snapped to the nearest preceding keyframe, no encoder involved at all
+    (owner requirement 2026-11-29).
+    """
+    escaped = src.replace("'", "'\\''")
+    with open(path, "w", encoding="utf-8") as f:
+        for s, e in kept:
+            f.write(f"file '{escaped}'\n")
+            f.write(f"inpoint {float(Fraction(s) / fps):.6f}\n")
+            f.write(f"outpoint {float(Fraction(e) / fps):.6f}\n")
+    return path
+
+
+def build_copy_command(list_file: str, out: str) -> list[str]:
+    """Stream-copy concat: every stream, no re-encode, parameters untouched."""
+    return [_resolve("ffmpeg"), "-hide_banner", "-nostdin", "-y",
+            "-f", "concat", "-safe", "0", "-i", list_file,
+            "-map", "0", "-c", "copy",
+            "-progress", "pipe:1", "-nostats",
+            "-f", _muxer_format(out), out]
+
+
 def _muxer_format(out_path: str) -> str:
     """ffmpeg muxer format from the target extension (.part must not rely on
     extension probing — ffmpeg cannot sniff a non-standard suffix)."""
@@ -99,68 +131,127 @@ class FinalizeError(RuntimeError):
     pass
 
 
-def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
-             encoder: str = "libx264", gpu_index: int | None = None,
-             cancel: callable | None = None,
-             progress: callable | None = None) -> str:
-    """Run the preferred pass to OUT.part then atomically replace the target."""
-    if not kept:
-        raise FinalizeError("nothing to keep — all regions deleted")
-    out = trim_output_path(src)
-    tmp = out + ".part"
-    argv = build_command(src, info, kept, tmp, encoder, gpu_index)
-    # PLAN §5: progress on pipe:1 (consumed), cancel KILLS the running encode
-    # — poll the cancel callback while the process is alive, not after it.
-    # stderr goes to a LOG FILE, not PIPE: nobody drains the pipe while we
-    # poll, and a full OS pipe buffer deadlocks ffmpeg (hung n150w, 2026-11-27).
-    err_log = tmp + ".stderr"
-    errf = open(err_log, "w+b")
-    total_kept = sum(e - s for s, e in kept)
+def _run_child(argv: list[str], err_path: str,
+               cancel: callable | None = None,
+               on_ms: callable | None = None) -> int:
+    """Run one ffmpeg child; stderr -> file (an undrained PIPE deadlocks ffmpeg,
+    learned on n150w 2026-11-27), stdout carries -progress (parsed on a
+    reader thread), and the caller's Qt event loop keeps running."""
+    errf = open(err_path, "w+b")
     p = subproc.popen(argv, stdout=subprocess.PIPE, stderr=errf)
-
-    # PLAN §5 "-progress pipe:1 progress parsed": a daemon reader thread
-    # consumes the pipe (reading it from the poll loop would block; leaving
-    # it unread re-creates the stderr pipe deadlock). Progress = source
-    # frames ffmpeg has encoded, against the total kept frame count.
-    last_frame = {"n": 0}
+    last = {"ms": 0}
 
     def _pump():
         try:
             for line in p.stdout:
                 s = line.decode(errors="replace").strip()
-                if s.startswith("frame="):
-                    last_frame["n"] = int(s.split("=")[1])
-                    if progress:
-                        progress(min(last_frame["n"], total_kept), total_kept)
+                if s.startswith("out_time_ms="):
+                    try:
+                        last["ms"] = max(last["ms"], int(s.split("=")[1]) // 1000)
+                    except ValueError:
+                        pass
         except (OSError, ValueError):
             pass
-    if progress is not None:
-        t = threading.Thread(target=_pump, daemon=True)
-        t.start()
-    while p.poll() is None:
-        if cancel and cancel():
-            p.terminate()
-            p.wait(timeout=5)
-            errf.close()
-            os.path.exists(tmp) and os.unlink(tmp)
-            os.path.exists(err_log) and os.unlink(err_log)
-            raise FinalizeError("cancelled")
-        # pump the CALLER'S Qt event loop while polling (review #11): a bare
-        # sleep starves it — the GUI freezes and the progress QTimer never
-        # fires. Offscreen/tests without a QApplication are unaffected.
-        from PySide6.QtWidgets import QApplication
-        QApplication.processEvents()
-        time.sleep(0.1)
-    errf.close()
-    if cancel and cancel():
-        os.path.exists(tmp) and os.unlink(tmp)
-        raise FinalizeError("cancelled")
-    if p.returncode != 0:
-        why = open(err_log, "rb").read()[-400:].decode(errors="replace") \
-            if os.path.exists(err_log) else ""
+
+    if p.stdout is not None:
+        threading.Thread(target=_pump, daemon=True).start()
+    try:
+        while p.poll() is None:
+            if cancel and cancel():
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                raise FinalizeError("cancelled")
+            if on_ms:
+                on_ms(last["ms"])
+            from PySide6.QtWidgets import QApplication
+            QApplication.processEvents()
+            time.sleep(0.05)
+    finally:
+        errf.close()
+        if p.stdout is not None:
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
+    return p.returncode
+
+
+def _err_text(err_path: str) -> str:
+    try:
+        with open(err_path, "rb") as f:
+            return f.read()[-400:].decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
+             encoder: str = "libx264", gpu_index: int | None = None,
+             cancel: callable | None = None,
+             progress: callable | None = None) -> str:
+    """Trim + concatenate WITHOUT re-encoding, atomically.
+
+    Default: one stream-copy ffmpeg run over a concat list (inpoint/outpoint
+    per kept range). A whole-file trim is a plain file copy. The filtered
+    encoder pass is only a fallback for sources ffmpeg refuses to copy.
+    """
+    import shutil
+    import tempfile
+
+    if not kept:
+        raise FinalizeError("nothing to keep — all regions deleted")
+    out = trim_output_path(src)
+    tmp = out + ".part"
+    total_frames = sum(e - s for s, e in kept) or 1
+    total_ms = int(total_frames * 1000 / float(info.fps)) or 1
+
+    # 1) nothing cut away -> byte-identical copy (identical parameters)
+    if kept == [(0, info.duration_frames)]:
+        if progress:
+            progress(total_frames, total_frames)
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, out)
+        return out
+
+    def _on_ms(ms: int):
+        if progress:
+            done = min(total_frames, int(ms * float(info.fps) / 1000))
+            progress(done, total_frames)
+
+    # 2) lossless cut: concat list + `-c copy`
+    tmp_dir = tempfile.mkdtemp(prefix="vt-finalize-")
+    err_log = os.path.join(tmp_dir, "copy.stderr")
+    copy_ok = False
+    try:
+        lst = build_copy_list(src, kept, info.fps,
+                              os.path.join(tmp_dir, "list.txt"))
+        rc = _run_child(build_copy_command(lst, tmp), err_log, cancel, _on_ms)
+        if rc == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, out)
+            if progress:
+                progress(total_frames, total_frames)
+            copy_ok = True
+            return out
+        copy_err = _err_text(err_log)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if copy_ok:
+        return out
+
+    # 3) fallback: filtered re-encode (only when the source cannot be copied)
+    argv = build_command(src, info, kept, tmp, encoder, gpu_index)
+    err_log = tmp + ".stderr"
+    rc = _run_child(argv, err_log, cancel)
+    if rc != 0:
+        why = _err_text(err_log)
         os.path.exists(tmp) and os.unlink(tmp)
         os.path.exists(err_log) and os.unlink(err_log)
-        raise FinalizeError(f"ffmpeg finalize failed: {why}")
+        raise FinalizeError(
+            f"stream copy failed ({copy_err[-200:]}); re-encode also failed: {why}")
     os.path.exists(err_log) and os.unlink(err_log)
+    if progress:
+        progress(total_frames, total_frames)
     os.replace(tmp, out)
     return out

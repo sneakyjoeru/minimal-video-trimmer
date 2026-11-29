@@ -182,9 +182,9 @@ def test_hotkeys_io_delete_space(qtbot, model, wf, monkeypatch):
     win._on_delete_segment()                # delete span 330..400
     assert len(model.regions) == 3          # deleted region added
     QTest.keyClick(win, Qt.Key.Key_Space)   # Space plays…
-    assert win.btn_play.text() == "\u23f8"
+    assert win._playing is True
     QTest.keyClick(win, Qt.Key.Key_Space)   # …and pauses
-    assert win.btn_play.text() == "\u25b6"
+    assert win._playing is False
     if win._engine is not None:
         win._engine.stop()
 
