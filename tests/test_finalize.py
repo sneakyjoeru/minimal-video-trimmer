@@ -1,0 +1,145 @@
+"""Step 7 test (PLAN §7.7): finalize command strings + real run on
+fixture_2a.mkv — 2 audio streams preserved, duration == kept ±1 frame,
+no decode errors."""
+import json
+import os
+import subprocess
+
+import pytest
+
+from app.finalize import audio_samples, build_command, build_filter_graph, finalize, trim_output_path
+from app.model import Region, TrimModel
+from app.probe import MediaInfo, probe
+
+FIXTURE = "tests/fixtures/fixture_2a.mkv"
+
+
+@pytest.fixture(scope="module")
+def info():
+    return probe(FIXTURE)
+
+
+@pytest.fixture(scope="module")
+def kept(info):
+    model = TrimModel(info.fps, info.duration_frames,
+                      [Region(100, 150, 0, True), Region(250, 300, 1, True)])
+    return model.kept_ranges()
+
+
+# --- command strings ----------------------------------------------------------
+def test_trim_output_path():
+    # os.path-based assertions (os.path.split/rsplit are OS-neutral, the
+    # separators are not — n150w runs this suite too, 2026-11-27)
+    import os
+    assert trim_output_path(os.path.join("media", "Movie.mkv")) == \
+        os.path.join("media", "Movie.trim.mkv")
+    assert trim_output_path(os.path.join("media", "clip.mp4")) == \
+        os.path.join("media", "clip.trim.mp4")
+    assert trim_output_path("noext") == "noext.trim.mkv"
+
+
+def test_audio_sample_math(info):
+    # 25 fps, 44100 Hz: frame 100 -> sample 176400 exactly
+    assert audio_samples(100, 44100, info.fps) == 176400
+    assert audio_samples(0, 44100, info.fps) == 0
+
+
+def test_filter_graph_shape(info, kept):
+    graph = build_filter_graph(info, kept)
+    for s, e in kept:
+        assert f"trim=start_frame={s}:end_frame={e}" in graph
+    n = len(kept)
+    # asetpts=... contains the setpts=... substring; count video branches net
+    assert graph.count("setpts=PTS-STARTPTS") - graph.count("asetpts=PTS-STARTPTS") \
+        == n
+    assert graph.count("asetpts=PTS-STARTPTS") == n * len(info.audio_tracks)
+    for track in info.audio_tracks:
+        sr = track["sample_rate"]
+        # segment-start frames are 0, 150, 300 — every atrim chain starts there
+        assert f"atrim=start_sample={audio_samples(150, sr, info.fps)}" in graph
+        assert f"atrim=start_sample={audio_samples(300, sr, info.fps)}" in graph
+    assert f"concat=n={n}:v=1:a=0[vout]" in graph
+    assert "[aout0]" in graph and "[aout1]" in graph
+
+
+def test_command_maps_every_stream(info, kept):
+    argv = build_command(FIXTURE, info, kept, "/tmp/out.mkv")
+    assert argv[1:5] == ["-hide_banner", "-nostdin", "-y", "-i"]
+    assert "-map" in argv and argv[argv.index("-map") + 1] == "[vout]"
+    assert "[aout0]" in argv and "[aout1]" in argv
+    assert "-c:v" in argv and argv[argv.index("-c:v") + 1] == "libx264"
+    assert "-c:a" in argv and "-b:a" in argv
+
+
+# --- real run ------------------------------------------------------------------
+def test_finalize_real_run(info, kept, tmp_path):
+    src = os.path.join(str(tmp_path), "fixture_2a.mkv")
+    import shutil
+    shutil.copy(FIXTURE, src)
+    info2 = probe(src)
+    kept2 = TrimModel(info2.fps, info2.duration_frames,
+                      [Region(100, 150, 0, True), Region(250, 300, 1, True)]
+                      ).kept_ranges()
+    out = finalize(src, info2, kept2)   # default encoder: CPU libx264
+    assert out == os.path.join(str(tmp_path), "fixture_2a.trim.mkv")
+    assert os.path.isfile(out) and not os.path.exists(out + ".part")
+
+    # ffprobe: 1 video + 2 audio streams, duration == kept ±1 frame
+    p = subprocess.run(
+        [_ff("ffprobe"), "-v", "error", "-show_entries",
+         "stream:format", "-of", "json", out],
+        capture_output=True, text=True)
+    d = json.loads(p.stdout)
+    kinds = [s["codec_type"] for s in d["streams"]]
+    assert kinds.count("video") == 1
+    assert kinds.count("audio") == 2, "audio tracks not preserved"
+    dur = float(d["format"]["duration"])
+    kept_frames = sum(e - s for s, e in kept2)
+    expected = kept_frames / float(info2.fps)      # 400/25 = 16.0 s
+    assert dur == pytest.approx(expected, abs=1.0 / float(info2.fps) + 0.05)
+
+    # decode check: ffmpeg -v error -i OUT -f null - prints nothing
+    q = subprocess.run(
+        [_ff("ffmpeg"), "-nostdin", "-v", "error", "-i", out, "-f", "null", "-"],
+        capture_output=True, text=True)
+    assert q.stderr.strip() == "", f"decode errors: {q.stderr[-300:]}"
+
+
+def _ff(tool: str) -> str:
+    from app.probe import _resolve
+    return _resolve(tool)
+
+
+def test_finalize_cancel_flow(qtbot, info, kept, monkeypatch):
+    """Review #11: PLAN §5 cancel must be reachable from the UI — click
+    Finalize, a second click requests the cancel, the poll loop sees it."""
+    import array
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    from app.model import TrimModel
+    from app.finalize import FinalizeError
+    from PySide6.QtWidgets import QMessageBox
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a: None))
+    calls = []
+
+    def fake_finalize(src, i, k, encoder=None, gpu_index=None,
+                      progress=None, cancel=None):
+        # mid-encode: a click must REQUEST the cancel (flag), never re-enter
+        # finalize — closing verification caught the re-entrancy bug
+        win.btn_finalize.click()                     # click DURING the encode
+        calls.append(cancel() if cancel else None)   # sees True now
+        calls.append(win.btn_finalize.text())
+        raise FinalizeError("boom")                  # encode "fails" fast
+    monkeypatch.setattr("app.finalize.finalize", fake_finalize)
+    model = TrimModel(info.fps, info.duration_frames,
+                      [Region(100, 150, 0, True)])
+    wf = Waveform(array.array("h", [16000] * 1250), 100, FIXTURE)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    win.show()
+    win.btn_finalize.click()
+    assert calls == [True, "Cancelling…"]   # cancel WIRED + requested mid-encode
+    assert win.btn_finalize.isEnabled()  # clickable — a click CAN request it
+    assert win._enc_cancel is False      # encode finished, flag reset
+    assert win._encoding is False        # no encode in flight anymore

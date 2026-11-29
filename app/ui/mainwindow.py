@@ -1,0 +1,626 @@
+"""Main window shell (PLAN step 4): preview label on top, waveform timeline at
+the bottom, marker/segment buttons. Playback engine arrives in step 6."""
+from __future__ import annotations
+
+import os
+from fractions import Fraction
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton,
+                               QVBoxLayout, QWidget)
+
+from ..audio import AudioTrack
+from ..model import TrimModel
+from ..waveform import Waveform
+from .previewview import PreviewView
+from .waveformwidget import WaveformWidget
+
+
+class MainWindow(QWidget):
+    # worker threads (waveform analysis, GPU probing) report back through
+    # queued signals so nothing blocks the GUI thread (owner report 2026-11-28:
+    # the waveform took >1 min with the window frozen)
+    wave_peaks = Signal(object)      # growing Waveform snapshot
+    wave_done = Signal(object)       # final Waveform
+    wave_failed = Signal(str)
+    gpu_options = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Minimal Video Trimmer")
+        self._model: TrimModel | None = None
+        self._wf: Waveform | None = None
+        self._markers: list[int] = []       # pending marker frames (max 256)
+        self._undo: list[tuple] = []        # (regions, markers) snapshots
+        self._marker_dragging = False
+        self._enc_cancel = False       # cancel requested mid-encode
+        self._encoding = False         # an encode is in flight (guard vs re-entrancy)
+        self.audio = AudioTrack()      # sound during playback (silent if unsupported)
+
+        self.preview = PreviewView()
+        self.preview.add_requested.connect(self._on_add_file)
+        self.preview.file_dropped.connect(self.load_path)
+
+        self.wave = WaveformWidget()
+        self.wave.setObjectName("waveform")
+
+        self.btn_marker = QPushButton("Set marker (X/S)")
+        self.btn_marker.setObjectName("btn_marker")
+        self.btn_del_segment = QPushButton("Delete region")
+        self.btn_del_segment.setObjectName("btn_del_segment")
+        self.btn_restore = QPushButton("Restore region")
+        self.btn_restore.setObjectName("btn_restore")
+        self.btn_undo = QPushButton("Undo")
+        self.btn_undo.setObjectName("btn_undo")
+        self.btn_undo.setEnabled(False)
+        self.btn_finalize = QPushButton("Finalize")
+        self.btn_finalize.setObjectName("btn_finalize")
+        self.btn_finalize.setEnabled(False)
+        self.btn_play = QPushButton("\u25b6")     # play icon; \u23f8 while playing
+        self.btn_play.setObjectName("btn_play")
+        self.btn_play.setFixedWidth(44)
+        self.btn_play.setEnabled(False)
+        self.gpu_selector = QComboBox()
+        self.gpu_selector.setObjectName("gpu_selector")
+
+        # bar sits ON TOP of the timeline, next to the markers it acts on
+        marker_bar = QHBoxLayout()
+        for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
+                  self.btn_undo):
+            marker_bar.addWidget(b)
+        marker_bar.addStretch(1)
+
+        # keyboard belongs to the app, not the buttons: Qt would otherwise
+        # treat Space as "click the focused button" and arrows as focus moves
+        # (owner 2026-11-29: Space set a marker, arrows switched buttons)
+        for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
+                  self.btn_undo, self.btn_play, self.btn_finalize):
+            b.setFocusPolicy(Qt.NoFocus)
+        self.preview.btn_add.setFocusPolicy(Qt.NoFocus)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.btn_play)
+        buttons.addStretch(1)
+        buttons.addWidget(QLabel("GPU:"))
+        buttons.addWidget(self.gpu_selector)
+        buttons.addWidget(self.btn_finalize)     # Finalize right of the GPU
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.preview, 3)
+        layout.addLayout(marker_bar)
+        layout.addWidget(self.wave, 1)
+        layout.addLayout(buttons)
+
+        self.btn_marker.setToolTip("Set marker at the playhead  (X / S / I)")
+        self.btn_del_segment.setToolTip(
+            "Skip the span between the closest left and right markers")
+        self.btn_restore.setToolTip(
+            "Restore that span for playback and the final cut")
+        self.btn_undo.setToolTip("Undo the last timeline change  (Ctrl+Z)")
+        self.btn_play.setToolTip("Play / pause  (Space)")
+        self.wave.marker_add_requested.connect(self._set_marker_at)
+        self.btn_finalize.setToolTip("Write <name>.trim.<ext> with the selected encoder")
+        self.wave.setToolTip(
+            "Click/drag to seek · wheel to zoom · drag left/right to pan")
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.wave.seek_requested.connect(self._on_seek)
+        self.wave.marker_close_requested.connect(self._on_marker_close)
+        self.wave.marker_moved.connect(self._on_marker_moved)
+        self.wave.markers_settled.connect(self._on_markers_settled)
+        self.btn_marker.clicked.connect(self._on_set_marker)
+        self.btn_del_segment.clicked.connect(self._on_delete_segment)
+        self.btn_restore.clicked.connect(self._on_restore_region)
+        self.btn_undo.clicked.connect(self.undo)
+        self.btn_play.clicked.connect(self._on_play)
+        self.btn_finalize.clicked.connect(self._on_finalize)
+        self._engine = None                      # PlaybackEngine, step 6
+        self._scrub_timer = None                 # 60 ms scrub debounce (PLAN §2)
+        self._scrub_frame = 0
+
+    # --- model wiring ----------------------------------------------------------
+    def start_gpu_detect(self):
+        """Detect encoders OFF the GUI thread: each probe is a real encode
+        (up to 15 s), and on Windows each used to flash a console window."""
+        import threading
+        self.gpu_selector.addItem("Detecting encoders…", None)
+        self.gpu_options.connect(self._fill_gpu_options)
+        threading.Thread(target=self._gpu_worker, daemon=True).start()
+
+    def _gpu_worker(self):
+        from ..gpu import detect_encoders
+        try:
+            opts = detect_encoders()
+        except Exception:            # never kill the app for a probe failure
+            opts = []
+        self.gpu_options.emit(opts)
+
+    def _fill_gpu_options(self, opts):
+        label = self.gpu_selector.currentText()
+        self.gpu_selector.clear()
+        for opt in opts:
+            self.gpu_selector.addItem(opt.label, opt)
+        if not opts:
+            from ..gpu import GpuOption
+            self.gpu_selector.addItem(GpuOption("libx264", "CPU (libx264)", None).label,
+                                      GpuOption("libx264", "CPU (libx264)", None))
+        idx = self.gpu_selector.findText(label)
+        self.gpu_selector.setCurrentIndex(max(0, idx))
+
+    def start_waveform(self, path: str):
+        """Analyse audio in the background and draw it as it arrives."""
+        import threading
+        self._wf = Waveform(__import__("array").array("h"), 100, path)
+        self._wave_title = self.windowTitle()
+        self.setWindowTitle(f"{self._wave_title}  —  analysing audio…")
+        self.wave_peaks.connect(self._on_wave_peaks)
+        self.wave_done.connect(self._on_wave_done)
+        self.wave_failed.connect(self._on_wave_failed)
+        threading.Thread(target=self._waveform_worker, args=(path,),
+                         daemon=True).start()
+
+    def _waveform_worker(self, path: str):
+        from ..waveform import iter_waveform
+        try:
+            final = None
+            for wf in iter_waveform(path):
+                final = wf
+                self.wave_peaks.emit(wf)
+            if final is not None:
+                self.wave_done.emit(final)
+        except Exception as e:                        # noqa: BLE001
+            self.wave_failed.emit(str(e))
+
+    def _on_wave_peaks(self, wf: Waveform):
+        self._wf = Waveform(wf.peaks, wf.peaks_per_sec, wf.path or self._wf.path)
+        if self._model is not None:
+            # set_peaks keeps the user's zoom/pan: a streamed snapshot used to
+            # reset the view to the whole file (owner: "setting 2 markers
+            # shrinks timeline")
+            self.wave.set_peaks(self._wf)
+        self.wave.update()
+
+    def _on_wave_done(self, wf: Waveform):
+        self._on_wave_peaks(wf)
+        if getattr(self, "_wave_title", None):
+            self.setWindowTitle(self._wave_title)
+
+    def _on_wave_failed(self, msg: str):
+        if getattr(self, "_wave_title", None):
+            self.setWindowTitle(self._wave_title)
+        self.preview.set_message(f"waveform failed: {msg[:120]}")
+
+    def _on_add_file(self):
+        from PySide6.QtWidgets import QFileDialog
+        path = QFileDialog.getOpenFileName(
+            self, "Open video", "",
+            "Videos (*.mp4 *.mkv *.mov *.webm *.m4v *.avi);;All files *")[0]
+        if path:
+            self.load_path(path)
+
+    def load_path(self, path: str):
+        """Open a video: probe (fast), then load and analyse in the background."""
+        from ..model import TrimModel
+        from ..probe import probe
+        info = probe(path)
+        model = TrimModel(info.fps, info.duration_frames, [])
+        self._media_info = info
+        self.setWindowTitle(f"Minimal Video Trimmer — {os.path.basename(path)}")
+        self.load(model)
+        self.start_waveform(path)   # (keyframe scan removed: it delayed opening)
+        self.show_frame(0)
+        return model
+
+    # --- arrow stepping --------------------------------------------------------
+    def _step_frames(self, delta: int):
+        if self._model is None:
+            return
+        f = max(0, min(self._model.duration_frames - 1,
+                       self._playhead_frame() + delta))
+        self.seek_to_frame(f)
+        self.show_frame(f)
+
+    def _step_seconds(self, delta: float):
+        if self._model is None:
+            return
+        sec = self.wave.playhead_sec + delta
+        sec = max(0.0, min(sec, self.wave.duration))
+        f = max(0, min(self._model.duration_frames - 1,
+                       int(round(sec * float(self._model.fps)))))
+        self.seek_to_frame(f)
+        self.show_frame(f)
+
+    def _step_keyframe_unused(self, direction: int):
+        if self._model is None or not self._keyframes:
+            return
+        t = float(self._playhead_frame()) / float(self._model.fps)
+        if direction > 0:
+            nxt = next((k for k in self._keyframes if k > t + 1e-6), None)
+        else:
+            prev = self._keyframes
+            nxt = next((k for k in reversed(prev) if k < t - 1e-6), None)
+        if nxt is None:
+            return
+        f = max(0, min(self._model.duration_frames - 1,
+                       int(round(nxt * float(self._model.fps)))))
+        self.seek_to_frame(f)
+        self.show_frame(f)
+
+    def load_gpu_options(self):
+        """Fill the encoder selector with detected devices (main GPU first,
+        CPU fallback last) — PLAN §6/step 8."""
+        from ..gpu import detect_encoders
+        self.gpu_selector.clear()
+        for opt in detect_encoders():
+            self.gpu_selector.addItem(opt.label, opt)
+        return self.gpu_selector.count()
+
+    def selected_encoder(self):
+        opt = self.gpu_selector.currentData()
+        return (opt.key, opt.index) if opt is not None else ("libx264", None)
+
+    def load(self, model: TrimModel, wf: Waveform | None = None):
+        self._model = model
+        # a new file invalidates the playback engine: it holds the OLD source
+        # and ranges (owner report 2026-11-29: after dragging another video in,
+        # Play/Stop behaved wrongly because the engine still pointed at the
+        # previous file)
+        if self._engine is not None:
+            self._engine.stop()
+            self._engine = None
+            self.audio.stop()
+            self.btn_play.setText("\u25b6")
+        self._clear_markers()
+        if wf is None:               # async path: start_waveform fills it in
+            import array
+            wf = Waveform(array.array("h"), 100,
+                          self._wf.path if self._wf is not None else "")
+        self._wf = wf
+        self.wave.set_sources(model, wf)
+        self._sync_buttons()
+        self.btn_play.setEnabled(True)
+        self.show_frame(0)
+
+    # --- playback (PLAN step 6 engine) ------------------------------------------
+    def _on_play(self):
+        if self._model is None:
+            return
+        if not self._wf or not self._wf.path or not os.path.isfile(self._wf.path):
+            return                      # no real source on disk: nothing to pipe
+        from ..playback import PlaybackEngine
+        if self._engine is not None and self._engine.state != "stopped":
+            # stop works even if the engine already said "finished" — the
+            # button used to restart playback instead (owner 2026-11-29)
+            self._engine.stop()
+            self.audio.stop()
+            self.btn_play.setText("\u25b6")
+            return
+        if self._engine is None:
+            from ..probe import probe as _probe
+            info = _probe(self._wf.path)
+            # pipe geometry: scale=-2:H keeps the source aspect — the QImage
+            # stride must match the pipe's ACTUAL width (review #8: 854 was
+            # hardcoded and garbled 4:3 sources)
+            w = max(2, round(self.PREVIEW_H * info.width / max(1, info.height)
+                             / 2) * 2)
+            self._engine = PlaybackEngine(self._wf.path, self._model,
+                                          width=w, height=self.PREVIEW_H)
+            self._engine.playhead.connect(self._on_engine_playhead)
+        self._engine.play(self._playhead_frame())
+        self.audio.load(self._wf.path)          # PLAN: sound while playing
+        self.audio.play_at(self._frame_ms(self._playhead_frame()))
+        self.btn_play.setText("\u23f8")
+
+    def _frame_ms(self, frame: int) -> float:
+        if self._model is None or not self._model.fps:
+            return 0.0
+        return float(frame) * 1000.0 / float(self._model.fps)
+
+    def _on_engine_playhead(self, frame: int):
+        # this slot runs 25x/s during playback; an exception here used to kill
+        # the process silently (owner report 2026-11-28) — log and keep going
+        try:
+            self._present_engine_frame(frame)
+        except Exception as exc:                      # noqa: BLE001
+            from ..diag import record_exception
+            record_exception("_on_engine_playhead", exc)
+
+    def _present_engine_frame(self, frame: int):
+        self.audio.sync(self._frame_ms(frame))     # drift > 400 ms -> reseek
+        self.seek_to_frame(frame)
+        # preview comes from the playback pipeline (no re-scrub subprocess per
+        # presented frame — review #2 fix 2026-11-27)
+        self.show_preview_bytes(self._engine.last_frame_bytes if self._engine
+                                else None)
+
+    def show_preview_bytes(self, raw_rgb: bytes | None):
+        """Preview label from the playback pipe's raw rgb24 frame."""
+        if not raw_rgb:
+            return
+        w = self._engine._width if self._engine is not None else self.PREVIEW_W
+        # bytesPerLine MUST be w*3: Qt pads scanlines to a 4-byte boundary for
+        # a 3-byte format whenever the raw width does not divide evenly, which
+        # sheared every row of the preview (owner: "skews and interlaces")
+        img = QImage(raw_rgb, w, self.PREVIEW_H, w * 3,
+                     QImage.Format.Format_RGB888)
+        self.preview.set_image(img.copy())
+
+    PREVIEW_W, PREVIEW_H = 854, 480      # playback pipe geometry (scale=-2:480)
+
+    def show_frame(self, frame: int):
+        """Preview label: the frame under the playhead (scrub path, PLAN §2),
+        DEBOUNCED 60 ms dropping stale requests (PLAN §2 contract; review #2)."""
+        if self._wf is None or not self._wf.path:
+            return
+        self._scrub_frame = frame
+        if self._scrub_timer is None:
+            from PySide6.QtCore import QTimer
+            self._scrub_timer = QTimer(self)
+            self._scrub_timer.setSingleShot(True)
+            self._scrub_timer.timeout.connect(self._do_scrub)
+        self._scrub_timer.start(60)
+
+    def _do_scrub(self):
+        frame = getattr(self, "_scrub_frame", 0)
+        try:
+            from PySide6.QtGui import QImage
+            from ..preview import scrub_png
+            img = QImage()
+            img.loadFromData(scrub_png(self._wf.path, frame, self._model.fps,
+                                       height=self.PREVIEW_H),
+                             "PNG")
+            self.preview.set_image(img)
+        except (OSError, RuntimeError):     # ffmpeg missing/failed — never
+            self.preview.set_message(f"frame {frame}")   # swallow test failures
+
+    def _on_finalize(self):
+        """Write <name>.trim.<ext> (PLAN §5) with the selected encoder."""
+        if self._model is None:
+            return
+        if self._encoding:
+            # PLAN §5 cancel IS reachable (closing verification caught the
+            # re-entrancy: an in-flight encode must set the cancel flag, not
+            # start a second finalize on the same .part)
+            self._enc_cancel = True
+            self.btn_finalize.setText("Cancelling…")
+            return
+        self._enc_cancel = False
+        from ..finalize import FinalizeError, finalize
+        from ..probe import probe
+        key, idx = self.selected_encoder()
+        info = probe(self._wf.path)
+        kept = self._model.kept_ranges()
+        # Qt own-thread rule (review #10/#11): the progress callback fires on
+        # the finalize reader thread, so it may only touch a plain int; the
+        # GUI thread reflects it through a QTimer poll (the finalize poll loop
+        # pumps the event loop, so the timer DOES fire). The button doubles as
+        # Cancel — clicking it again requests the cancel, never a second encode.
+        pct_box = [0]
+
+        def _prog(done_frames, total):            # PLAN §5 parsed progress
+            pct_box[0] = int(done_frames * 100 / max(1, total))
+
+        poll = QTimer(self)
+        poll.setInterval(200)
+        poll.timeout.connect(lambda: self.btn_finalize.setText(
+            f"Cancel ({pct_box[0]}%)"))
+        self.btn_finalize.setText("Cancel (0%)")
+        self._encoding = True
+        poll.start()
+        try:
+            out = finalize(self._wf.path, info, kept, encoder=key,
+                           gpu_index=idx, progress=_prog,
+                           cancel=lambda: self._enc_cancel)
+            self.setWindowTitle(f"Minimal Video Trimmer — done: {out}")
+        except FinalizeError as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Finalize", str(e))
+        finally:
+            poll.stop()
+            self._encoding = False
+            self.btn_finalize.setText("Finalize")
+            self._enc_cancel = False
+            self._sync_buttons()
+
+
+    def _sync_buttons(self):
+        self.btn_finalize.setEnabled(bool(self._model and self._model.regions))
+
+    # --- marker buttons (PLAN step 4: two-marker region flow) ------------------
+    def keyPressEvent(self, ev):
+        """PLAN §8 borrowed hotkeys: I/O markers, Del removes the region under
+        the playhead, Space plays/stops (review #6: these had no handler)."""
+        if (ev.modifiers() & Qt.ControlModifier) and ev.key() == Qt.Key.Key_Z:
+            self.undo()
+            return
+        if ev.key() == Qt.Key.Key_Left:
+            self._step_frames(-1)
+            return
+        if ev.key() == Qt.Key.Key_Right:
+            self._step_frames(1)
+            return
+        if ev.key() == Qt.Key.Key_Up:
+            self._step_seconds(1.0)         # inverted per owner 2026-11-29
+            return
+        if ev.key() == Qt.Key.Key_Down:
+            self._step_seconds(-1.0)
+            return
+        if ev.key() in (Qt.Key.Key_X, Qt.Key.Key_I, Qt.Key.Key_S) and self._model is not None:
+            self._set_marker_at(self._playhead_frame())
+        elif ev.key() == Qt.Key.Key_O and self._model is not None:
+            self._set_marker_at(self._playhead_frame())
+        elif ev.key() == Qt.Key.Key_Delete and self._model is not None:
+            f = self._playhead_frame()
+            hit = next((r for r in self._model.regions if r.start <= f < r.end),
+                       None)
+            if hit is not None:
+                # Del removes the WHOLE region under the playhead (the
+                # model's remove_region only drops an overlapping marker
+                # range; a hotkey deletes the track segment itself)
+                self._model.regions.remove(hit)
+                self._sync_buttons()
+                self.wave.update()
+        elif ev.key() == Qt.Key.Key_Space:
+            self._on_play()
+        else:
+            super().keyPressEvent(ev)
+
+    def seek_to_frame(self, frame: int):
+        """Programmatic seek (playback engine, step 6): source frame -> playhead."""
+        if self._model is None:
+            return
+        self.wave.set_playhead(self._model.frame_to_seconds(frame))
+
+    def _on_seek(self, frame: int):
+        # markers are marks; spans are only changed by the Delete/Restore
+        # region buttons (owner 2026-11-29) — a click just seeks
+        # widget already moved its own playhead; here we refresh the preview
+        # (REQUIREMENTS "preview of current frame": seek while paused = one
+        # debounced scrub — review #7: show_frame had no seek caller)
+        self.seek_to_frame(frame)
+        if self._engine is not None and self._engine.state == "playing":
+            # PLAN §2 "seek while playing = kill + respawn at mapped time":
+            # play() kills the pipe and respawns at frame — and the preview
+            # keeps coming from the playback pipe (no second ffmpeg child,
+            # review #8 one-child contract)
+            self._engine.play(frame)
+            self.audio.play_at(self._frame_ms(frame))
+        else:
+            self.show_frame(frame)
+
+    def _on_set_marker(self):
+        """Each press drops a marker; the segment between two markers becomes
+        a region when the user clicks that span (owner redesign 2026-11-28:
+        markers are marks, regions come from interacting with the span)."""
+        if self._model is None:
+            return
+        self._set_marker_at(self._playhead_frame())
+
+    MAX_MARKERS = 256
+
+    def _snapshot(self):
+        """Push an undo state before a timeline mutation (Ctrl+Z)."""
+        import copy
+        if self._model is None:
+            return
+        self._undo.append((copy.deepcopy(self._model.regions),
+                           list(self._markers)))
+        del self._undo[:-100]
+        self.btn_undo.setEnabled(True)
+
+    def undo(self):
+        if not self._undo or self._model is None:
+            self.btn_undo.setEnabled(False)
+            return False
+        regions, markers = self._undo.pop()
+        self._model.regions = regions
+        self._markers = markers
+        self.wave.set_markers(markers)
+        self.wave.update()
+        self._sync_buttons()
+        self.btn_undo.setEnabled(bool(self._undo))
+        return True
+
+    def _set_marker_at(self, frame: int):
+        if len(self._markers) >= self.MAX_MARKERS:
+            self.preview.set_message("marker limit reached (256)")
+            return
+        self._snapshot()
+        self._markers = sorted(self._markers + [frame])
+        self.wave.set_markers(self._markers)
+        self.btn_marker.setText("Set marker")
+        self.wave.update()
+
+    def _nearest_marker_span(self, frame: int) -> tuple[int, int] | None:
+        """(left, right) = the closest markers on each side of `frame`.
+        Both must exist — Delete/Restore region act ONLY on that span
+        (owner 2026-11-29)."""
+        ms = sorted(self._markers)
+        left = [m for m in ms if m <= frame]
+        right = [m for m in ms if m > frame]
+        # clip start/end are implicit markers, so the first/last part of the
+        # video can be removed without adding a marker at the very edge
+        # (owner 2026-11-29)
+        a = left[-1] if left else 0
+        b = right[0] if right else self._model.duration_frames
+        if b <= a:
+            return None
+        return a, b
+
+    def _on_marker_moved(self, index: int, frame: int):
+        """Drag handle below the ✕ moves that marker on the timeline."""
+        ms = sorted(self._markers)
+        if not (0 <= index < len(ms)):
+            return
+        if not self._marker_dragging:
+            self._marker_dragging = True
+            self._snapshot()               # one undo step per drag
+        self._markers[index] = frame       # clamped between neighbours already
+        self.wave.update()
+
+    def _on_markers_settled(self):
+        if self._marker_dragging:
+            self._marker_dragging = False
+            self.wave.set_markers(self._markers)
+
+    def _on_marker_close(self, index: int):
+        """The ✕ on top of a marker deletes exactly that marker."""
+        ms = sorted(self._markers)
+        if not (0 <= index < len(ms)):
+            return
+        self._snapshot()
+        self._markers = [m for m in self._markers if m != ms[index]]
+        self.wave.set_markers(self._markers)
+        self.wave.update()
+
+    def _clear_markers(self):
+        self._markers = []
+        self.wave.set_markers([])
+        self.btn_marker.setText("Set marker")
+
+    def _playhead_frame(self) -> int:
+        """Source frame under the playhead (playhead lives on the kept timeline)."""
+        if self._model is None:
+            return 0
+        f = int(round(self.wave.playhead_sec * float(self._model.fps)))
+        return max(0, min(f, max(0, self._model.duration_frames - 1)))
+
+    def _on_delete_marker(self):
+        """Remove the marker nearest the playhead (the button sits on top of
+        the markers it deletes — owner 2026-11-28)."""
+        if not self._markers:
+            return
+        self._snapshot()
+        f = self._playhead_frame()
+        nearest = min(self._markers, key=lambda m: abs(m - f))
+        self._markers = [m for m in self._markers if m != nearest]
+        self.wave.set_markers(self._markers)
+        self.wave.update()
+
+    def _on_restore_region(self):
+        """Restore acts ONLY on the span between the closest left and right
+        markers (owner 2026-11-29): it returns that segment to playback and
+        the final cut."""
+        if self._model is None:
+            return
+        span = self._nearest_marker_span(self._playhead_frame())
+        if span is None:
+            self.preview.set_message("need a marker on both sides")
+            return
+        self._snapshot()
+        self._model.set_span_deleted(*span, deleted=False)
+        self._sync_buttons()
+        self.wave.update()
+
+    def _on_delete_segment(self):
+        """Delete acts ONLY on the span between the closest left and right
+        markers (owner 2026-11-29). Markers stay put."""
+        if self._model is None:
+            return
+        span = self._nearest_marker_span(self._playhead_frame())
+        if span is None:
+            self.preview.set_message("need a marker on both sides")
+            return
+        self._snapshot()
+        self._model.set_span_deleted(*span, deleted=True)
+        self._sync_buttons()
+        self.wave.update()

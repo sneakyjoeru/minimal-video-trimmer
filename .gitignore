@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+.pyi-work/
+# PyInstaller default intermediates dir (cwd-relative)
+build/video-trimmer/
+*.part
+.ship/
+video-trimmer-tools.txt
+video-trimmer-error.log
+release/
+dist-linux/
+.pytest_cache/
