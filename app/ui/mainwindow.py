@@ -84,6 +84,7 @@ class MainWindow(QWidget):
 
         # bar sits ON TOP of the timeline, next to the markers it acts on
         self._set_transport(False)
+        self._set_transport(False, keyframe=True)   # purple triangle
         marker_bar = QHBoxLayout()
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
                   self.btn_undo):
@@ -104,8 +105,8 @@ class MainWindow(QWidget):
         buttons.addStretch(1)
         buttons.addWidget(QLabel("GPU:"))
         buttons.addWidget(self.gpu_selector)
-        buttons.addWidget(self.btn_finalize)     # keyframe cut (instant)
         buttons.addWidget(self.btn_precise)      # precision cut (re-encode)
+        buttons.addWidget(self.btn_finalize)     # keyframe cut (instant)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.preview, 3)
@@ -370,7 +371,7 @@ class MainWindow(QWidget):
         self.show_frame(f)
 
     @staticmethod
-    def _transport_icon(playing: bool) -> "QIcon":
+    def _transport_icon(playing: bool, purple: bool = False) -> "QIcon":
         """Play/pause drawn with QPainter: font glyphs (\u25b6/\u23f8) render
         inconsistently across platforms and looked broken (owner 2026-11-29)."""
         from PySide6.QtCore import QPoint, Qt as _Qt
@@ -381,7 +382,7 @@ class MainWindow(QWidget):
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(_Qt.NoPen)
-        p.setBrush(QColor(235, 235, 235))
+        p.setBrush(QColor(168, 85, 247) if purple else QColor(235, 235, 235))
         if playing:
             p.drawRect(9, 7, 4, 16)
             p.drawRect(17, 7, 4, 16)
@@ -450,7 +451,14 @@ class MainWindow(QWidget):
         self.btn_precise.setText("Precision cut")
         self._sync_buttons()
 
-    def _set_transport(self, playing: bool):
+    def _set_transport(self, playing: bool, keyframe: bool = False):
+        btn = self.btn_play_kf if keyframe else self.btn_play
+        btn.setIcon(self._transport_icon(playing, purple=keyframe))
+        btn.setIconSize(QSize(22, 22))
+        if keyframe:
+            btn.setToolTip("Pause keyframe preview  (Space: precision)" if playing
+                           else "Play as a KEYFRAME cut will do it")
+            return
         self._playing = playing
         self.btn_play.setIcon(self._transport_icon(playing))
         self.btn_play.setIconSize(QSize(22, 22))
@@ -528,10 +536,15 @@ class MainWindow(QWidget):
         self._engine = PlaybackEngine(self._wf.path, self._model, width=w,
                                       height=self.PREVIEW_H, ranges=ranges)
         self._engine.playhead.connect(self._on_engine_playhead)
-        self._engine.play(ranges[0][0])
+        # start where the playhead is (owner 2026-11-29); inside a removed
+        # span, resume at the next kept segment
+        f = self._playhead_frame()
+        start = next((s for s, e in ranges if s <= f < e),
+                     next((s for s, e in ranges if s > f), ranges[0][0]))
+        self._engine.play(start)
         self.audio.load(self._wf.path)
-        self.audio.play_at(self._frame_ms(ranges[0][0]))
-        self._set_transport(True)
+        self.audio.play_at(self._frame_ms(start))
+        self._set_transport(True, keyframe=True)
 
     def _on_play(self):
         if self._model is None:

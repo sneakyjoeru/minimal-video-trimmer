@@ -2,6 +2,22 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.9 — 2026-11-29
+
+### Fixed
+- Keyframe playback starts at the current playhead position (and resumes at the
+  next kept segment when the playhead sits inside a removed span), not from the
+  beginning of the clip.
+
+## v1.0.8 — 2026-11-29
+
+### Changed
+- Keyframe-cut affordances are **purple**: the second play button (keyframe
+  preview) now has its own purple play/pause icon, and the cut markers on the
+  timeline are purple triangles pointing up along the bottom edge — they sit
+  where the instant cut will really start (inside the removed span).
+- **Precision cut** sits to the left of **Keyframe cut**.
+
 ## v1.0.7 — 2026-11-29
 
 ### Added

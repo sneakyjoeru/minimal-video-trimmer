@@ -45,7 +45,7 @@ MARKER_COLOR = QColor(250, 204, 21)          # amber, distinct from lanes
 PEN_MARKER = QPen(MARKER_COLOR, 2, Qt.DashLine)
 PEN_MARKER_TEXT = QPen(MARKER_COLOR, 1)
 BRUSH_MARKER_BADGE = QBrush(QColor(40, 40, 40, 235))
-BRUSH_CUT = QBrush(QColor(255, 122, 184))     # keyframe-cut triangle (pink)
+BRUSH_CUT = QBrush(QColor(168, 85, 247))      # keyframe-cut triangle (purple)
 PEN_MARKER_BADGE_TEXT = QPen(QColor(250, 204, 21), 1)
 
 

@@ -617,3 +617,18 @@ def test_keyframe_preview_ranges_and_play_buttons(qtbot, model, wf):
     assert win.btn_play_kf is not None
     assert "keyframe" in win.btn_play_kf.toolTip().lower()
     assert "precision" in win.btn_play.toolTip().lower()
+
+
+def test_purple_keyframe_affordances(qtbot, model, wf):
+    """Purple triangle on the keyframe play button and on the cut markers;
+    Precision cut sits left of Keyframe cut (owner 2026-11-29)."""
+    from app.ui.waveformwidget import BRUSH_CUT
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1000, 600)
+    win.load(model, wf)
+    win.show()
+    assert not win.btn_play_kf.icon().isNull(), "keyframe play has no icon"
+    assert not win.btn_play.icon().isNull(), "precise play has no icon"
+    assert BRUSH_CUT.color().blue() > 200 and BRUSH_CUT.color().green() < 140
+    assert win.btn_precise.x() < win.btn_finalize.x(), "Precision must be left"
