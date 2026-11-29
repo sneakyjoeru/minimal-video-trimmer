@@ -1,5 +1,8 @@
 # Minimal Video Trimmer
 
+![Minimal Video Trimmer](docs/screenshot.png)
+
+
 A simple GUI video trimmer: preview the current frame, scrub on the audio
 waveform, mark regions to delete, finalize into `<name>.trim.<ext>` next to
 the source with **all audio tracks preserved**. Built on ffmpeg-in-PATH with
