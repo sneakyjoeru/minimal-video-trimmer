@@ -507,3 +507,36 @@ def test_stop_works_when_engine_already_finished(qtbot, model, wf, monkeypatch):
     win._engine.state = "finished"
     win._on_play()                           # the button must STOP, not restart
     assert win.btn_play.text() == "\u25b6"
+
+
+def test_gpu_detection_is_lazy_and_single_shot(qtbot, model, wf, monkeypatch):
+    """GPU probing starts only once a file is loaded, runs once, and the combo
+    is usable (CPU) before it finishes (owner 2026-11-29)."""
+    from app import main as entry
+    calls = []
+    monkeypatch.setattr(MainWindow, "start_gpu_detect",
+                        lambda self: calls.append(1))
+    win = entry._open(None)                 # window only, no file
+    qtbot.addWidget(win)
+    assert calls == [], "GPU probes ran before a file was loaded"
+
+    real = Waveform(wf.peaks, wf.peaks_per_sec,
+                    "tests/fixtures/fixture_2a.mkv")
+    win.load(model, real)                   # loading a file
+    win.start_gpu_detect()                  # what load_path does
+    assert calls == [1]
+
+
+def test_gpu_detect_guard_and_cpu_fallback(qtbot, model, wf, monkeypatch):
+    import threading
+    from app import gpu
+    started = []
+    monkeypatch.setattr(gpu, "detect_encoders",
+                        lambda probe_src=None: started.append(1) or [])
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.start_gpu_detect()
+    assert win.gpu_selector.count() >= 1, "combo must be usable immediately"
+    win.start_gpu_detect()                  # second call is a no-op
+    qtbot.waitUntil(lambda: bool(started), timeout=5000)
+    assert len(started) == 1

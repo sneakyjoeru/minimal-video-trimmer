@@ -129,8 +129,7 @@ def _open(path: str | None):
     from app.ui.mainwindow import MainWindow
 
     win = MainWindow()
-    win.show()                       # UI first: no modal dialog on startup
-    win.start_gpu_detect()           # background: real encode probes, no windows
+    win.show()                       # UI first: no modal dialog, no probes
     if path:                         # argv path (or file association) only
         win.load_path(path)
     return win

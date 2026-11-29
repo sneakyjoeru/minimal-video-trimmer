@@ -34,6 +34,7 @@ class MainWindow(QWidget):
         self._markers: list[int] = []       # pending marker frames (max 256)
         self._undo: list[tuple] = []        # (regions, markers) snapshots
         self._marker_dragging = False
+        self._gpu_started = False          # GPU probing is lazy (on file load)
         self._enc_cancel = False       # cancel requested mid-encode
         self._encoding = False         # an encode is in flight (guard vs re-entrancy)
         self.audio = AudioTrack()      # sound during playback (silent if unsupported)
@@ -119,10 +120,16 @@ class MainWindow(QWidget):
 
     # --- model wiring ----------------------------------------------------------
     def start_gpu_detect(self):
-        """Detect encoders OFF the GUI thread: each probe is a real encode
-        (up to 15 s), and on Windows each used to flash a console window."""
+        """Detect encoders OFF the GUI thread, lazily: only once a file is
+        loaded, so the window never waits on GPU probes (owner 2026-11-29:
+        "load gpus when ui is already active and file can be loaded. It's not
+        crucial for editing"). The combo already offers CPU meanwhile."""
         import threading
-        self.gpu_selector.addItem("Detecting encoders…", None)
+        if self._gpu_started:
+            return
+        self._gpu_started = True
+        if self.gpu_selector.count() == 0:      # usable before the probes end
+            self.gpu_selector.addItem("CPU (libx264)", None)
         self.gpu_options.connect(self._fill_gpu_options)
         threading.Thread(target=self._gpu_worker, daemon=True).start()
 
@@ -207,6 +214,7 @@ class MainWindow(QWidget):
         self.setWindowTitle(f"Minimal Video Trimmer — {os.path.basename(path)}")
         self.load(model)
         self.start_waveform(path)   # (keyframe scan removed: it delayed opening)
+        self.start_gpu_detect()     # background, after the UI + file are up
         self.show_frame(0)
         return model
 
