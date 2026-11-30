@@ -1,6 +1,6 @@
 # Minimal Video Trimmer
 
-![Minimal Video Trimmer](docs/screenshot.png)
+<p align="center"><img src="docs/screenshot.webp" alt="Minimal Video Trimmer" width="900"></p>
 
 
 A simple GUI video trimmer: preview the current frame, scrub on the audio
