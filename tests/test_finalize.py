@@ -68,7 +68,8 @@ def test_command_maps_every_stream(info, kept):
     assert "-map" in argv and argv[argv.index("-map") + 1] == "[vout]"
     assert "[aout0]" in argv and "[aout1]" in argv
     assert "-c:v" in argv and argv[argv.index("-c:v") + 1] == "libx264"
-    assert "-c:a" in argv and "-b:a" in argv
+    assert "-c:a:0" in argv and "-c:a:1" in argv      # per-track codec
+    assert "-map" in argv and "0:s?" in argv           # subtitles ride along
 
 
 # --- real run ------------------------------------------------------------------

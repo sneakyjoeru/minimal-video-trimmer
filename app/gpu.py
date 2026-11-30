@@ -61,13 +61,17 @@ def encoder_for_source(encoder: str, source_codec: str | None) -> str:
 
 def bitrate_args(codec: str, target_kbps: int) -> list[str]:
     """Rate-capped args: the output can never grow beyond the source bitrate,
-    which — with a shorter duration — guarantees a smaller file."""
+    which — with a shorter duration — guarantees a smaller file.
+
+    Software encoders use bounded CRF (quality decides, maxrate caps at the
+    source rate); hardware encoders use the capped bitrate directly."""
     k = max(400, int(target_kbps))
-    return ["-b:v", f"{k}k", "-maxrate", f"{int(k * 1.15)}k",
-            "-bufsize", f"{int(k * 2)}k",
-            "-preset", "medium"] if codec in ("libx264", "libx265") else \
-           ["-b:v", f"{k}k", "-maxrate", f"{int(k * 1.15)}k",
-            "-bufsize", f"{int(k * 2)}k"]
+    cap = ["-maxrate", f"{k}k", "-bufsize", f"{int(k * 2)}k"]
+    if codec == "libx264":
+        return ["-crf", "23", *cap, "-preset", "medium"]
+    if codec == "libx265":
+        return ["-crf", "26", *cap, "-preset", "medium"]
+    return ["-b:v", f"{k}k", *cap]
 
 
 def encoder_args(encoder: str, gpu_index: int | None = None):

@@ -11,54 +11,59 @@ secondary selectable). One source tree, portable app per OS (Windows/macOS/Linux
 
 ## Usage
 
-1. `video-trimmer` — the window opens with an empty preview area: press
-   **Add file…** inside it or drop a video onto it (no startup dialog). A path
-   on the command line is opened directly.
-2. The window opens immediately; encoder detection and the audio analysis run
-   in the background. The waveform streams in while ffmpeg decodes, so a long
-   file on a network share starts drawing at once instead of showing nothing.
-   On Windows every ffmpeg/ffprobe child runs with `CREATE_NO_WINDOW` — no
-   console windows flash at startup or while scrubbing (2026-11-28).
-   Playback has sound (QtMultimedia, kept within 400 ms of the presented
-   frame; silent-and-working when the platform has no audio backend) and the
-   picture is fitted to the preview area, which sits on a diagonal 3 px stripe
-   backdrop.
-3. Scrub: click/drag the colored playhead line on the waveform; mouse wheel
-   zooms the waveform around the cursor; a click jumps to frame.
-3. `Set marker` (**X** / **S** / **I**) drops marks; up to 256. Markers are
-   marks only: segments between them are NEVER highlighted or deleted. Each
-   marker carries a ✕ badge on top that deletes exactly that marker
-   (`Delete marker` removes the one nearest the playhead). `Delete region` /
-   `Restore region` act ONLY on the span between the closest left and right
-   markers — that span becomes a red skipped segment, or returns to playback
-   and the final cut. `Ctrl+Z` / `Undo` steps back through region+marker
-   changes. `Space` plays/pauses; `←`/`→` step 1 frame; `↑`/`↓` step by
-   keyframe.
-4. `Delete segment` marks the region under the playhead as removed (skipped
-   during playback, excluded from the output); `Restore region` puts it back —
-   it plays and is included in the final cut again. The timeline axis is the
-   source length and never shrinks; only the mouse wheel zooms, and zooming
-   out stops at "whole file fits the window".
-5. Pick the encoder from the GPU dropdown (main GPU first, `CPU (libx264)`
-   last). `Finalize` writes `<dir>/<name>.trim.<ext>` atomically (via
-   `.part`), re-encoding video with the selected GPU encoder and every audio
-   track to AAC 256k.
+1. **Open a video.** The window starts with an empty preview area: press
+   **Add file…** or drop a video onto it. A path on the command line opens
+   directly. The waveform streams in while ffmpeg decodes (background), the
+   GPU/encoder list fills itself in a moment later, and nothing blocks the
+   window — on Windows every ffmpeg/ffprobe child runs hidden (no console
+   windows, ever).
 
-Requirements: **ffmpeg and ffprobe must be findable** on your machine — the
-app looks in process PATH first, then the CURRENT PATH from the Windows
-registry (a PATH edited after Explorer started is invisible to double-clicks),
-then its own folder (dropping `ffmpeg.exe`/`ffprobe.exe` next to
-`video-trimmer.exe` is a valid install), then the standard install dirs
-(winget, chocolatey, scoop, `C:\ffmpeg`). Missing tools produce a blocking
-dialog with the install hint and the path of a diagnostics file, never a
-crash. `video-trimmer --checktools` prints what resolved and every directory
-searched (added 2026-11-27 after the first SneakyPC run reported ffmpeg
-missing although it is in PATH).
+2. **Look around.**
+   - Click/drag the playhead to scrub; the picture is fitted to the preview
+     area over a diagonal-stripe backdrop and updates from the playback pipe.
+   - Mouse wheel zooms (stops at "whole file fits the window"); **drag left or
+     right** on the timeline pans the zoomed view.
+   - `Space` play/pause (frame-accurate preview). The **purple play button**
+     previews the *keyframe cut* instead — each kept segment starts at the
+     keyframe before the cut, exactly like the instant cut will keep. Both
+     play from the current position.
+   - `←` / `→` step one frame, `↑` / `↓` step one second.
+   - Sound plays via QtMultimedia, kept within ~400 ms of the frame.
+
+3. **Mark what to cut.**
+   - **X / S / I** or a **double-click** drops a marker (up to 256). Markers
+     are marks only — nothing is highlighted or deleted between them.
+   - Each marker has a **✕** badge (delete it) and a **≡** grip (drag it).
+   - **Delete region** marks the span between the closest left and right
+     markers as skipped (red); **Restore region** brings it back. Start and end
+     of the video count as markers. **Right-clicking the timeline** does the
+     same: on a red segment it restores it, anywhere else it deletes the span.
+   - `Ctrl+Z` / Undo steps back through region and marker changes.
+
+4. **Cut it.**
+   - **Precision cut** — frame-accurate: re-encodes the video with the
+     selected encoder (same codec family as the source when the GPU supports
+     it, bitrate capped below the source) and keeps each audio track's codec
+     and channel layout (FLAC/PCM stays lossless FLAC, AAC/AC-3/E-AC-3/MP3/
+     Opus/Vorbis keep theirs), plus subtitles and metadata. Always smaller
+     than the source for a shorter clip.
+   - **Keyframe cut** — instant stream copy, no re-encoding at all: every
+     stream is copied untouched and cuts snap to keyframes (the purple
+     triangles on the timeline show exactly where). The button shows an
+     hourglass while it works, then a green tick.
+   Both write `<name>.trim.<ext>` next to the source, atomically.
+
+5. **Pick the encoder.** One entry per GPU with the real device name (main
+   first), plus `CPU (libx264)`. `--checktools` prints every encoder probe
+   and every directory searched for ffmpeg.
 
 ## Limitations (v1)
 
-- Audio is re-encoded to AAC 256k (a filtered concat cannot stream-copy);
-  the FLAC-for->6ch mkv exception is not implemented in v1 (always AAC).
+- The precision cut re-encodes audio (a filtered concat cannot stream-copy),
+  but it keeps each track's codec and channel layout: FLAC/PCM stays lossless
+  FLAC (up to 6 channels untouched; 7.1 works too), AAC/AC-3/E-AC-3 keep their
+  codec and bitrate, MP3/Opus/Vorbis keep theirs; exotic codecs fall back to
+  AAC. The keyframe cut never touches the audio at all.
 - The startup GPU probe runs on the GUI thread (up to ~2 min on a hung GPU:
   8 candidate probes x 15 s timeout, main GPU first).
 - Subtitles and chapter markers are dropped in v1 (stream-copy fast path

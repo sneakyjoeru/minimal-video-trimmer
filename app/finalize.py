@@ -32,6 +32,39 @@ from .probe import MediaInfo, _resolve
 AUDIO_BITRATE = "256k"
 
 
+def _src_audio_kbps(track: dict) -> int:
+    k = _kbps(track, 192)
+    return max(96, min(256, k))
+
+
+def audio_plan(track: dict) -> tuple[str, list[str]]:
+    """How to re-encode ONE audio track in the precision pass: keep the source
+    codec and channel layout whenever possible.
+
+    The README's unimplemented exception is now implemented (owner 2026-11-30):
+    * FLAC (and PCM) sources stay lossless FLAC — up to 6 channels is the
+      normal case, but FLAC also carries 7.1, so nothing is downmixed;
+    * AAC/AC-3/E-AC-3 stay their codec at the source bitrate;
+    * MP3/Opus/Vorbis keep their codec; anything exotic falls back to AAC.
+    """
+    codec = (track.get("codec_name") or "").lower()
+    kbps = str(_src_audio_kbps(track)) + "k"
+    table = {
+        "flac": ("flac", []),
+        "pcm_s16le": ("flac", []),
+        "pcm_s24le": ("flac", []),
+        "pcm_s32le": ("flac", []),
+        "pcm_f32le": ("flac", []),
+        "aac": ("aac", ["-b:a", kbps]),
+        "ac3": ("ac3", ["-b:a", kbps]),
+        "eac3": ("eac3", ["-b:a", kbps]),
+        "mp3": ("libmp3lame", ["-q:a", "2"]),
+        "opus": ("libopus", ["-b:a", kbps]),
+        "vorbis": ("libvorbis", ["-q:a", "4"]),
+    }
+    return table.get(codec, ("aac", ["-b:a", AUDIO_BITRATE]))
+
+
 def trim_output_path(src: str) -> str:
     """`<dir>/<name>.trim.<ext>` next to the source (owner requirement)."""
     d, base = os.path.split(src)
@@ -204,8 +237,14 @@ def build_command(src: str, info: MediaInfo, kept: list[tuple[int, int]],
     for a in range(len(info.audio_tracks)):
         argv += ["-map", f"[aout{a}]"]
     argv += ["-c:v", enc, *bitrate_args(enc, plan["target_kbps"]),
-             "-pix_fmt", plan["pix_fmt"],
-             "-c:a", "aac", "-b:a", f"{plan['audio_kbps']}k",
+             "-pix_fmt", plan["pix_fmt"]]
+    # per-track audio: same codec & bitrate as the source where possible
+    for a, track in enumerate(info.audio_tracks):
+        codec, args = audio_plan(track)
+        argv += [f"-c:a:{a}", codec]
+        for flag, val in zip(args[::2], args[1::2]):
+            argv += [f"{flag}:{a}", val]
+    argv += ["-map", "0:s?", "-c:s", "copy",     # subtitles ride along
              "-map_metadata", "0",
              "-progress", "pipe:1", "-nostats",
              "-f", _muxer_format(out), out]   # -f binds the OUTPUT file (.part)

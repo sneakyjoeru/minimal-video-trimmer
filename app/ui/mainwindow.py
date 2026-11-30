@@ -33,6 +33,11 @@ class MainWindow(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Minimal Video Trimmer")
+        icon_path = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "assets", "app.png")
+        if os.path.isfile(icon_path):
+            from PySide6.QtGui import QIcon
+            self.setWindowIcon(QIcon(icon_path))
         self._model: TrimModel | None = None
         self._wf: Waveform | None = None
         self._markers: list[int] = []       # pending marker frames (max 256)
