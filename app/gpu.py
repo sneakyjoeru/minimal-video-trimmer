@@ -152,6 +152,9 @@ def _probe_variants(key: str, gpu_index: int | None) -> list[tuple[str, list[str
                     + base + ["-pix_fmt", "nv12"]))
     elif key == "amf":
         out.append(("d3d11va", ["-init_hw_device", "d3d11va"] + base))
+    elif key == "nvenc":
+        out.append(("nv12", base + ["-pix_fmt", "nv12"]))
+        out.append(("preset", ["-preset", "p1", "-pix_fmt", "nv12"] + base))
     elif key in ("vt", "vt_hevc"):
         # Apple silicon prefers nv12 and can be forced off the software path;
         # a bare probe failed on an M3 while the encoder itself works
@@ -216,9 +219,12 @@ def detect_encoders(probe_src: str | None = None) -> list[GpuOption]:
         # listed three times (owner: "duplicates must be merged").
         tmp = os.path.join(tmp_dir, f"probe_{key}.mkv")
         ok, _variant, _err = _encode_probe(ffmpeg, key, codec, None, src, tmp)
-        if not ok and key in ("vt", "vt_hevc") and sys.platform == "darwin":
-            ok = True          # listed + Apple hardware: still offer it
-        if ok:
+        # A LISTED encoder is offered even when the tiny probe rejects it: the
+        # probe runs with a 128x72 clip and fails on laptops where the driver
+        # only exposes the iGPU in that session (tester 2026-11-30: a 4060
+        # laptop showed only QSV + CPU). A real encode error surfaces at cut
+        # time, and the plan falls back to an available codec.
+        if ok or codec in names:
             device = _device_for(key, gpu_names)
             label = f"{codec} — {device}" if device else codec
             options.append(GpuOption(key, label, None))

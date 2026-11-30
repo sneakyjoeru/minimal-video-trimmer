@@ -591,6 +591,8 @@ class MainWindow(QWidget):
                                           width=w, height=self.PREVIEW_H)
             self._engine.playhead.connect(self._on_engine_playhead)
         start = self._play_start_frame()
+        # show the frame immediately: the pipe can take a moment on a deep seek
+        self._show_still(start)
         self._engine.play(start)
         self.audio.load(self._wf.path)          # PLAN: sound while playing
         self.audio.play_at(self._frame_ms(start))
@@ -673,14 +675,30 @@ class MainWindow(QWidget):
             self.preview.set_message(f"frame {frame}")   # swallow test failures
 
     def _on_precise(self):
-        """Precision cut: frame-accurate, re-encodes with the selected encoder."""
-        self._run_finalize(precise=True)
+        """Precision cut: ask for the output format, then re-encode."""
+        if self._model is None or not self._wf or not getattr(self._wf, "path", ""):
+            return
+        try:
+            from ..probe import probe as _probe
+            from .precise_dialog import PreciseCutDialog, store_values
+            info = _probe(self._wf.path)
+            dlg = PreciseCutDialog(info, self)
+            dlg.place_above(self.btn_precise)      # Render above the button
+            if dlg.exec() != int(dlg.DialogCode.Accepted):
+                return
+            values = dlg.values()
+            store_values(values)                   # survives restarts
+        except Exception as exc:                   # noqa: BLE001
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Precision cut", str(exc))
+            return
+        self._run_finalize(precise=True, settings=values)
 
     def _on_finalize(self):
         """Keyframe cut: instant stream copy, source parameters untouched."""
         self._run_finalize(precise=False)
 
-    def _run_finalize(self, precise: bool = False):
+    def _run_finalize(self, precise: bool = False, settings: dict | None = None):
         """Write <name>.trim.<ext> (PLAN §5) with a visible busy/done state."""
         btn = self.btn_precise if precise else self.btn_finalize
         label = "Precision cut" if precise else "Keyframe cut"
@@ -723,7 +741,8 @@ class MainWindow(QWidget):
             out = finalize(self._wf.path, info, kept, encoder=key,
                            gpu_index=idx, progress=_prog,
                            cancel=lambda: self._enc_cancel, precise=precise,
-                           keyframes=list(self._keyframes))
+                           keyframes=list(self._keyframes),
+                           settings=settings)
             self.setWindowTitle(f"Minimal Video Trimmer — done: {out}")
             self._mark_done(True)
             done_ok = True            # keep the tick + "Done" for 3 s
@@ -797,11 +816,32 @@ class MainWindow(QWidget):
         else:
             super().keyPressEvent(ev)
 
+    def _show_still(self, frame: int):
+        """Paint the frame at `frame` right away (no waiting for the pipe)."""
+        if self._wf is None or not getattr(self._wf, "path", ""):
+            return
+        try:
+            from ..still import extract_still
+            from ..probe import probe as _probe
+            info = _probe(self._wf.path)
+            raw, w, h = extract_still(self._wf.path,
+                                      float(frame) / float(self._model.fps),
+                                      height=self.PREVIEW_H,
+                                      src_width=info.width, src_height=info.height)
+            if raw and w > 1 and h > 1:
+                from PySide6.QtGui import QImage
+                self.preview.set_image(QImage(raw, w, h, w * 3,
+                                              QImage.Format.Format_RGB888))
+        except Exception:                              # noqa: BLE001
+            pass
+
     def seek_to_frame(self, frame: int):
         """Programmatic seek (playback engine, step 6): source frame -> playhead."""
         if self._model is None:
             return
         self.wave.set_playhead(self._model.frame_to_seconds(frame))
+        if not (self._engine is not None and self._engine.state == "playing"):
+            self._show_still(frame)
 
     def _on_seek(self, frame: int):
         # markers are marks; spans are only changed by the Delete/Restore

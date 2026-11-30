@@ -149,7 +149,7 @@ def test_finalize_cancel_flow(qtbot, info, kept, monkeypatch):
 
     def fake_finalize(src, i, k, encoder=None, gpu_index=None,
                       progress=None, cancel=None, precise=False,
-                      keyframes=None):
+                      keyframes=None, settings=None):
         # mid-encode: a click must REQUEST the cancel (flag), never re-enter
         # finalize — closing verification caught the re-entrancy bug
         win.btn_finalize.click()                     # click DURING the encode
@@ -186,13 +186,18 @@ def test_two_finalize_modes(qtbot, info, kept, monkeypatch):
 
     def fake_finalize(src, i, k, encoder=None, gpu_index=None,
                       progress=None, cancel=None, precise=False,
-                      keyframes=None):
+                      keyframes=None, settings=None):
         seen.append(precise)
         return src + ".trim.mkv"
     monkeypatch.setattr("app.finalize.finalize", fake_finalize)
     model = TrimModel(info.fps, info.duration_frames,
                       [Region(100, 150, 0, True)])
     wf = Waveform(array.array("h", [1000] * 100), 100, FIXTURE)
+    from app.ui import precise_dialog
+    monkeypatch.setattr(precise_dialog.PreciseCutDialog, "place_above",
+                        lambda self, *a, **k: None)
+    monkeypatch.setattr(precise_dialog.PreciseCutDialog, "exec",
+                        lambda self: int(self.DialogCode.Accepted))
     win = MainWindow()
     qtbot.addWidget(win)
     win.load(model, wf)
@@ -235,6 +240,13 @@ def test_both_cut_buttons_show_busy_then_done(qtbot, info, kept, monkeypatch):
     from app.model import TrimModel
     monkeypatch.setattr("app.finalize.finalize",
                         lambda *a, **k: a[0] + ".trim.mkv")
+    # the precision button opens its settings dialog first: auto-accept it so
+    # this test exercises the busy/done state, not the modal window
+    from app.ui import precise_dialog
+    monkeypatch.setattr(precise_dialog.PreciseCutDialog, "place_above",
+                        lambda self, *a, **k: None)
+    monkeypatch.setattr(precise_dialog.PreciseCutDialog, "exec",
+                        lambda self: int(self.DialogCode.Accepted))
     model = TrimModel(info.fps, info.duration_frames,
                       [Region(100, 150, 0, True)])
     wf = Waveform(array.array("h", [1000] * 100), 100, FIXTURE)

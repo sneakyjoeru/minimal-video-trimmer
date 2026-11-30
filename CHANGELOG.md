@@ -2,6 +2,29 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.19 — 2026-11-30
+
+### Added
+- **Precision cut settings window.** The Precision cut button now opens a
+  window with the final vertical resolution (width follows the aspect ratio),
+  frame rate, video bitrate and audio bitrate. It opens with the source's own
+  values, remembers your edits across videos and app restarts, and its
+  **Original** button restores "match the source". The window is placed so its
+  **Render** button sits right above the Precision cut button.
+
+## v1.0.18 — 2026-11-30
+
+### Fixed
+- **Preview shows a picture the moment you press play.** Starting playback in
+  the middle of a file played the audio while the preview stayed blank until
+  the video pipe delivered its first frame; the frame at the start position is
+  now extracted and painted first (and while paused, seeking paints it too).
+- **GPU list no longer hides a laptop's discrete GPU.** Every encoder the
+  installed ffmpeg reports is offered; before, only encoders that passed a
+  128×72 test encode appeared, so an Optimus laptop showed only QSV + CPU.
+- **Play with the playhead inside a removed span** starts at the next kept
+  segment instead of presenting nothing.
+
 ## v1.0.17 — 2026-11-30
 
 ### Fixed

@@ -99,15 +99,22 @@ def audio_samples(frame: int, sample_rate: int, fps: Fraction) -> int:
     return round(Fraction(frame) * Fraction(sample_rate, 1) / fps)
 
 
-def build_filter_graph(info: MediaInfo, kept: list[tuple[int, int]]) -> str:
+def build_filter_graph(info: MediaInfo, kept: list[tuple[int, int]],
+                       height: int | None = None,
+                       fps: float | None = None) -> str:
     """filter_complex string: video chain + one atrim chain per audio track."""
     parts: list[str] = []
     # video
     vlabels = []
     for i, (s, e) in enumerate(kept):
         lbl = f"v{i}"
+        post = ""
+        if height:
+            post += f",scale=-2:{int(height)},setsar=1"
+        if fps:
+            post += f",fps={float(fps):.6g}"
         parts.append(f"[0:v]trim=start_frame={s}:end_frame={e},"
-                     f"setpts=PTS-STARTPTS[{lbl}]")
+                     f"setpts=PTS-STARTPTS{post}[{lbl}]")
         vlabels.append(lbl)
     parts.append("".join(f"[{l}]" for l in vlabels) +
                  f"concat=n={len(kept)}:v=1:a=0[vout]")
@@ -286,17 +293,22 @@ def _file_kbps(info: MediaInfo, default: int) -> int:
 
 def build_command(src: str, info: MediaInfo, kept: list[tuple[int, int]],
                   out: str, encoder: str = "libx264",
-                  gpu_index: int | None = None) -> list[str]:
+                  gpu_index: int | None = None,
+                  settings: dict | None = None) -> list[str]:
     """Frame-accurate pass that keeps the source's parameters and cannot grow.
 
     Codec family, pixel format and container come from the source, the video
     bitrate is capped below the source's, audio never exceeds the source rate.
     """
     plan = precision_plan(info, encoder)
+    settings = settings or {}
+    if settings.get("video_kbps"):
+        plan["target_kbps"] = int(settings["video_kbps"])
     enc = plan["codec"]
     _enc, _extra = encoder_args(encoder, gpu_index)
     argv = [_resolve("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", src,
-            "-filter_complex", build_filter_graph(info, kept),
+            "-filter_complex", build_filter_graph(
+                info, kept, settings.get("height"), settings.get("fps")),
             "-map", "[vout]"]
     for a in range(len(info.audio_tracks)):
         argv += ["-map", f"[aout{a}]"]
@@ -305,6 +317,8 @@ def build_command(src: str, info: MediaInfo, kept: list[tuple[int, int]],
     # per-track audio: same codec & bitrate as the source where possible
     for a, track in enumerate(info.audio_tracks):
         codec, args = audio_plan(track)
+        if settings.get("audio_kbps") and codec not in ("flac",):
+            args = ["-b:a", f"{int(settings['audio_kbps'])}k"]
         argv += [f"-c:a:{a}", codec]
         for flag, val in zip(args[::2], args[1::2]):
             argv += [f"{flag}:{a}", val]
@@ -380,7 +394,8 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
              cancel: callable | None = None,
              progress: callable | None = None,
              precise: bool = False,
-             keyframes: list[float] | None = None) -> str:
+             keyframes: list[float] | None = None,
+             settings: dict | None = None) -> str:
     """Trim + concatenate WITHOUT re-encoding, atomically.
 
     Default: one stream-copy ffmpeg run over a concat list (inpoint/outpoint
@@ -412,7 +427,7 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
 
     if precise:
         return _finalize_precise(src, info, kept, out, tmp, encoder, gpu_index,
-                                 cancel, progress, total_frames)
+                                 cancel, progress, total_frames, settings)
 
     # 2) lossless cut: concat list + `-c copy` (ranges snapped to keyframes so
     # the copy always starts on a decodable frame, owner 2026-11-30)
@@ -439,16 +454,17 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
 
     # 3) fallback: filtered re-encode (only when the source cannot be copied)
     return _finalize_precise(src, info, kept, out, tmp, encoder, gpu_index,
-                             cancel, progress, total_frames)
+                             cancel, progress, total_frames, settings)
 
 
 def _finalize_precise(src: str, info: MediaInfo, kept: list[tuple[int, int]],
                       out: str, tmp: str, encoder: str,
                       gpu_index: int | None, cancel: callable | None,
-                      progress: callable | None, total_frames: int) -> str:
+                      progress: callable | None, total_frames: int,
+                      settings: dict | None = None) -> str:
     """Frame-accurate pass: re-encodes the video (selected encoder) and every
     audio track (AAC 256k) through a filtered concat."""
-    argv = build_command(src, info, kept, tmp, encoder, gpu_index)
+    argv = build_command(src, info, kept, tmp, encoder, gpu_index, settings)
     err_log = tmp + ".stderr"
     rc = _run_child(argv, err_log, cancel)
     if rc != 0:

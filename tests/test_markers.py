@@ -705,3 +705,16 @@ def test_left_drag_does_not_add_marker(qtbot, model, wf):
     QTest.mouseMove(w, QPoint(460, 120))
     QTest.mouseDClick(w, Qt.LeftButton, Qt.NoModifier, QPoint(460, 120))
     assert win._markers == [], "double-click during a drag dropped a marker"
+
+
+def test_play_from_inside_removed_region_starts_next_kept(qtbot, model, wf):
+    """Pressing play with the playhead inside a removed span used to present no
+    frames at all; it must resume at the next kept segment (tester 2026-11-30)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    model.add_region(100, 200)          # kept: [0,100) and [200,500)
+    win._on_seek(150)                   # inside the removed span
+    assert win._play_start_frame() == 200
+    win._on_seek(50)                    # inside the first kept span
+    assert win._play_start_frame() == 50

@@ -18,8 +18,10 @@ def test_encoder_args_known_and_unknown():
         gpu.encoder_args("x264_nvidia", None)
 
 
-def test_detect_filters_missing_and_unproven(monkeypatch):
-    """Only encoders present in -encoders AND proven by a real encode ship."""
+def test_detect_lists_present_encoders_even_if_probe_fails(monkeypatch):
+    """Encoders ffmpeg lists are offered even when the tiny probe fails: the
+    probe is unreliable on laptops (a 4060 showed only QSV + CPU, tester
+    2026-11-30) and a real failure is handled at cut time."""
     calls = {"enc": 0, "probe": 0}
 
     def fake_run(argv, **kw):
@@ -41,8 +43,7 @@ def test_detect_filters_missing_and_unproven(monkeypatch):
     opts = gpu.detect_encoders()
     keys = [(o.key, o.index) for o in opts]
     assert ("qsv", None) in keys
-    assert not any(k == "nvenc" for k, _ in keys), "unproven encoder shipped"
-    assert "h264_nvenc" not in [o.label for o in opts]
+    assert any(k == "nvenc" for k, _ in keys), "listed NVENC must be offered"
     assert keys[-1] == ("libx264", None), "CPU fallback must be last"
     assert calls["probe"] >= 1
 
