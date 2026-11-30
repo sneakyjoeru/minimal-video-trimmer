@@ -59,24 +59,31 @@ secondary selectable). One source tree, portable app per OS (Windows/macOS/Linux
 
 ## Limitations (v1)
 
-- The precision cut re-encodes audio (a filtered concat cannot stream-copy),
-  but it keeps each track's codec and channel layout: FLAC/PCM stays lossless
-  FLAC (up to 6 channels untouched; 7.1 works too), AAC/AC-3/E-AC-3 keep their
-  codec and bitrate, MP3/Opus/Vorbis keep theirs; exotic codecs fall back to
-  AAC. The keyframe cut never touches the audio at all.
-- The startup GPU probe runs on the GUI thread (up to ~2 min on a hung GPU:
-  8 candidate probes x 15 s timeout, main GPU first).
-- Subtitles and chapter markers are dropped in v1 (stream-copy fast path
-  passes them through when cuts land on keyframes).
-- Video is re-encoded (H.264) on the keyframe fast path too; the stream-copy
-  fast path activates only when every cut lands on a keyframe.
-- A source whose extension has no matching ffmpeg container writes the
-  `.trim.<ext>` file with a matroska container inside (name kept, container
-  adapted — review #11).
-- Multi-GPU selection: NVIDIA `-gpu N` and macOS device index; AMD AMF has no
-  device index (a secondary AMD is warned once and encodes on the main GPU);
-  Intel QSV secondary devices are OS-specific.
-- The app writes only next to the source file it opened (no in-place replace).
+- **Keyframe cut is keyframe-accurate, not frame-accurate.** A stream copy can
+  only start decoding on a keyframe, so each kept span begins at the keyframe
+  at/just before it (the purple triangles on the timeline show where) and ends
+  at the next keyframe — a fraction of a second around a cut can shift. Use the
+  precision cut when the exact frame matters.
+- **Precision cut re-encodes** (a filtered concat cannot stream-copy): it keeps
+  the source codec family, pixel format, resolution, fps and container, caps
+  the video bitrate below the source and keeps each audio track's codec/channel
+  layout (FLAC/PCM stays lossless FLAC, up to 6 channels untouched, 7.1 fine;
+  AAC/AC-3/E-AC-3/MP3/Opus/Vorbis keep theirs; exotic codecs fall back to AAC).
+  Subtitles are copied as-is, so a subtitle can run a little past its cut.
+- Encoder list is one entry per GPU with the device name where the OS reports
+  it; AMD AMF has no device index (encodes on the main GPU) and Intel QSV
+  secondary devices are OS-specific.
+- A source whose extension has no matching ffmpeg container is written with a
+  matroska container inside the `.trim.<ext>` name.
+- Output always lands next to the source as `<name>.trim.<ext>`; an existing
+  file of that name is replaced atomically (`.part` → rename), the source is
+  never modified.
+- The GPU probe list is built when the window opens and runs in the background;
+  until it finishes the selector offers `CPU (libx264)`.
+- macOS: the bundle is unsigned, so the first launch needs right-click → Open.
+  Windows: the folder build must keep `_internal/` beside the exe.
+- Very large sources are limited by disk/IO rather than by the app: the
+  waveform is decoded once and cached in a temp dir that is removed on exit.
 
 ## Per-OS build (from this source tree)
 
