@@ -590,10 +590,25 @@ class MainWindow(QWidget):
             self._engine = PlaybackEngine(self._wf.path, self._model,
                                           width=w, height=self.PREVIEW_H)
             self._engine.playhead.connect(self._on_engine_playhead)
-        self._engine.play(self._playhead_frame())
+        start = self._play_start_frame()
+        self._engine.play(start)
         self.audio.load(self._wf.path)          # PLAN: sound while playing
-        self.audio.play_at(self._frame_ms(self._playhead_frame()))
+        self.audio.play_at(self._frame_ms(start))
         self._set_transport(True)
+
+    def _play_start_frame(self) -> int:
+        """Where playback must start: the playhead if it is inside a kept span,
+        else the next kept segment (starting inside a removed span produced no
+        frames at all — tester report 2026-11-30)."""
+        f = self._playhead_frame()
+        kept = self._model.kept_ranges() if self._model is not None else []
+        for s, e in kept:
+            if s <= f < e:
+                return f
+        nxt = next((s for s, e in kept if s > f), None)
+        if nxt is not None:
+            return nxt
+        return kept[0][0] if kept else 0
 
     def _frame_ms(self, frame: int) -> float:
         if self._model is None or not self._model.fps:
