@@ -81,8 +81,11 @@ def test_finalize_real_run(info, kept, tmp_path):
     kept2 = TrimModel(info2.fps, info2.duration_frames,
                       [Region(100, 150, 0, True), Region(250, 300, 1, True)]
                       ).kept_ranges()
-    out = finalize(src, info2, kept2)   # default encoder: CPU libx264
-    assert out == os.path.join(str(tmp_path), "fixture_2a.trim.mkv")
+    out = finalize(src, info2, kept2)   # keyframe cut (stream copy)
+    # the kept span is part of the file name (owner 2026-11-30)
+    assert out.startswith(os.path.join(str(tmp_path), "fixture_2a.trim start "))
+    assert "--end " in os.path.basename(out) and out.endswith(".mkv")
+    assert ":" not in os.path.basename(out), "colons are illegal on Windows"
     assert os.path.isfile(out) and not os.path.exists(out + ".part")
 
     # ffprobe: 1 video + 2 audio streams, duration == kept ±1 frame

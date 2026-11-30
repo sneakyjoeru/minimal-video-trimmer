@@ -2,6 +2,25 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.17 — 2026-11-30
+
+### Fixed
+- **Keyframe cut is fast again on long files.** The concat-list approach made
+  ffmpeg walk a 2-hour AV1 recording from the start for every kept range
+  (minutes); each range is now extracted with an INPUT seek (`-ss` before
+  `-i`, index seek) and the small parts are concatenated, which is the
+  LosslessCut approach — seconds instead of minutes, still zero re-encoding.
+
+### Added
+- **Install ffmpeg** button (right of Undo): downloads the newest portable
+  ffmpeg/ffprobe into the app's own folder (`<app>/ffmpeg/bin`), which the
+  tool search already covers — no admin rights and the system PATH is left
+  untouched.
+- **Trim span in the file name**: the output is now
+  `<name>.trim start HH.MM.SS.mmm--end HH.MM.SS.mmm.<ext>` (dots, not colons —
+  `:` is illegal in Windows file names), so several cuts of one video no longer
+  overwrite each other.
+
 ## v1.0.16 — 2026-11-30
 
 ### Fixed

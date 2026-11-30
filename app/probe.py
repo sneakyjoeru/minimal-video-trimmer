@@ -110,7 +110,10 @@ def _tool_dirs() -> list[str]:
     install dirs."""
     dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
     dirs += _registry_path_dirs()
-    dirs.append(_app_dir())
+    app_dir = _app_dir()
+    dirs.append(app_dir)
+    # a portable ffmpeg installed by the app's own button
+    dirs += [os.path.join(app_dir, "ffmpeg"), os.path.join(app_dir, "ffmpeg", "bin")]
     dirs += [b for b in _DEV_TOOLS_DIRS if b]
     dirs += _well_known_dirs()
     seen, out = set(), []

@@ -65,14 +65,34 @@ def audio_plan(track: dict) -> tuple[str, list[str]]:
     return table.get(codec, ("aac", ["-b:a", AUDIO_BITRATE]))
 
 
-def trim_output_path(src: str) -> str:
-    """`<dir>/<name>.trim.<ext>` next to the source (owner requirement)."""
+def _stamp(seconds: float) -> str:
+    """HH.MM.SS.mmm — dots instead of colons: `:` is illegal on Windows."""
+    ms = int(round(seconds * 1000))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s0, ms = divmod(ms, 1000)
+    return f"{h:02d}.{m:02d}.{s0:02d}.{ms:03d}"
+
+
+def trim_output_path(src: str, kept: list[tuple[int, int]] | None = None,
+                     fps: Fraction | None = None) -> str:
+    """`<dir>/<name>.trim start …--end …<ext>` next to the source.
+
+    The kept span is written into the name (owner 2026-11-30) so several cuts
+    of the same video do not overwrite each other and the times are visible in
+    the file list.
+    """
     d, base = os.path.split(src)
     stem, ext = (base, "")
     if "." in base:
         stem, _, ext = base.rpartition(".")
         ext = "." + ext
-    return os.path.join(d, f"{stem}.trim{ext or '.mkv'}")
+    suffix = ""
+    if kept and fps:
+        first, last = kept[0][0], kept[-1][1]
+        suffix = (f" start {_stamp(float(first) / float(fps))}"
+                  f"--end {_stamp(float(last) / float(fps))}")
+    return os.path.join(d, f"{stem}.trim{suffix}{ext or '.mkv'}")
 
 
 def audio_samples(frame: int, sample_rate: int, fps: Fraction) -> int:
@@ -144,6 +164,33 @@ def build_copy_list(src: str, kept: list[tuple[int, int]], fps: Fraction,
             f.write(f"inpoint {float(Fraction(s) / fps):.6f}\n")
             f.write(f"outpoint {float(Fraction(e) / fps):.6f}\n")
     return path
+
+
+def build_part_command(src: str, start: int, end: int, fps: Fraction,
+                       out: str) -> list[str]:
+    """One kept range, extracted with an INPUT seek (instant on any container).
+
+    The concat demuxer's inpoint/outpoint made ffmpeg walk the file from the
+    start for every range — minutes on a 2 h AV1 recording, while LosslessCut
+    does the same cut in seconds (tester report 2026-11-30). `-ss` before `-i`
+    seeks the index instead, and `-copyts -start_at_zero` keeps the part's
+    timestamps starting at zero so the concat stays sane.
+    """
+    t0 = float(Fraction(start) / fps)
+    dur = float(Fraction(end - start) / fps)
+    return [_resolve("ffmpeg"), "-hide_banner", "-nostdin", "-y",
+            "-ss", f"{t0:.6f}", "-i", src, "-t", f"{dur:.6f}",
+            "-map", "0", "-c", "copy", "-copyts", "-start_at_zero",
+            "-avoid_negative_ts", "make_zero",
+            "-f", _muxer_format(out), out]
+
+
+def build_concat_files_command(parts: list[str], list_file: str,
+                               out: str) -> list[str]:
+    return [_resolve("ffmpeg"), "-hide_banner", "-nostdin", "-y",
+            "-f", "concat", "-safe", "0", "-i", list_file,
+            "-map", "0", "-c", "copy", "-map_metadata", "0",
+            "-f", _muxer_format(out), out]
 
 
 def build_copy_command(list_file: str, out: str) -> list[str]:
@@ -345,7 +392,7 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
 
     if not kept:
         raise FinalizeError("nothing to keep — all regions deleted")
-    out = trim_output_path(src)
+    out = trim_output_path(src, kept, info.fps)
     tmp = out + ".part"
     total_frames = sum(e - s for s, e in kept) or 1
     total_ms = int(total_frames * 1000 / float(info.fps)) or 1

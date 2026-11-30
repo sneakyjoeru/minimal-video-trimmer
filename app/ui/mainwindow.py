@@ -64,6 +64,8 @@ class MainWindow(QWidget):
         self.btn_del_segment.setObjectName("btn_del_segment")
         self.btn_restore = QPushButton("Restore region")
         self.btn_restore.setObjectName("btn_restore")
+        self.btn_install = QPushButton("Install ffmpeg")
+        self.btn_install.setObjectName("btn_install")
         self.btn_undo = QPushButton("Undo")
         self.btn_undo.setObjectName("btn_undo")
         self.btn_undo.setEnabled(False)
@@ -93,7 +95,7 @@ class MainWindow(QWidget):
         self._sync_buttons()                        # nothing loaded yet
         marker_bar = QHBoxLayout()
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
-                  self.btn_undo):
+                  self.btn_undo, self.btn_install):
             marker_bar.addWidget(b)
         marker_bar.addStretch(1)
 
@@ -101,8 +103,8 @@ class MainWindow(QWidget):
         # treat Space as "click the focused button" and arrows as focus moves
         # (owner 2026-11-29: Space set a marker, arrows switched buttons)
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
-                  self.btn_undo, self.btn_play, self.btn_play_kf,
-                  self.btn_finalize, self.btn_precise):
+                  self.btn_undo, self.btn_install, self.btn_play,
+                  self.btn_play_kf, self.btn_finalize, self.btn_precise):
             b.setFocusPolicy(Qt.NoFocus)
         self.preview.btn_add.setFocusPolicy(Qt.NoFocus)
         buttons = QHBoxLayout()
@@ -127,6 +129,9 @@ class MainWindow(QWidget):
         self.btn_restore.setToolTip(
             "Restore that span for playback and the final cut")
         self.btn_undo.setToolTip("Undo the last timeline change  (Ctrl+Z)")
+        self.btn_install.setToolTip(
+            "Download the newest portable ffmpeg/ffprobe into this app's folder "
+            "(no admin rights, the system PATH is not modified)")
         self.btn_play.setToolTip(
             "Play / pause as a PRECISION cut will do it — frame-accurate  (Space)")
         self.btn_play_kf.setToolTip(
@@ -158,6 +163,7 @@ class MainWindow(QWidget):
         self.btn_del_segment.clicked.connect(self._on_delete_segment)
         self.btn_restore.clicked.connect(self._on_restore_region)
         self.btn_undo.clicked.connect(self.undo)
+        self.btn_install.clicked.connect(self._on_install_ffmpeg)
         self.btn_play.clicked.connect(self._on_play)
         self.btn_finalize.clicked.connect(self._on_finalize)
         self.btn_precise.clicked.connect(self._on_precise)
@@ -907,6 +913,40 @@ class MainWindow(QWidget):
         self._markers = [m for m in self._markers if m != nearest]
         self.wave.set_markers(self._markers)
         self.wave.update()
+
+    def _on_install_ffmpeg(self):
+        """Install a portable ffmpeg in the app folder (background thread)."""
+        import threading
+        self.btn_install.setEnabled(False)
+        self.btn_install.setText("Installing…")
+        self._install_state = {"done": None, "err": None}
+
+        def work():
+            try:
+                from ..install_ffmpeg import install
+                self._install_state["done"] = install()
+            except Exception as e:                       # noqa: BLE001
+                self._install_state["err"] = str(e)
+        threading.Thread(target=work, daemon=True).start()
+        self._install_timer = QTimer(self)
+        self._install_timer.setInterval(300)
+        self._install_timer.timeout.connect(self._install_poll)
+        self._install_timer.start()
+
+    def _install_poll(self):
+        state = getattr(self, "_install_state", None)
+        if not state:
+            return
+        if state["done"]:
+            self._install_timer.stop()
+            self.btn_install.setText("ffmpeg ready")
+            self.btn_install.setEnabled(True)
+            self.preview.set_message(f"ffmpeg installed: {state['done']}")
+        elif state["err"]:
+            self._install_timer.stop()
+            self.btn_install.setText("Install ffmpeg")
+            self.btn_install.setEnabled(True)
+            self.preview.set_message(f"ffmpeg install failed: {state['err'][:120]}")
 
     def _on_region_right_click(self, frame: int):
         """Right-click on the timeline: a skipped (red) region comes back, any
