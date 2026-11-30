@@ -57,6 +57,17 @@ secondary selectable). One source tree, portable app per OS (Windows/macOS/Linux
    first), plus `CPU (libx264)`. `--checktools` prints every encoder probe
    and every directory searched for ffmpeg.
 
+### How long a cut takes
+
+- **Keyframe cut** touches only the kept spans: ffmpeg seeks to each inpoint and
+  copies, so the cost scales with the KEPT duration, not the source length (a
+  2-hour AV1 file trimmed to a few minutes finishes in seconds).
+- **Precision cut** must decode and re-encode exactly the kept spans, plus one
+  audio encoder per audio track — that is where the CPU goes on long or
+  multi-audio sources, and the GPU only handles the video encode step.
+  There is no hardware *decode* path, so AV1/HEVC sources pay CPU for decoding
+  regardless of the cut mode.
+
 ## Limitations (v1)
 
 - **Keyframe cut is keyframe-accurate, not frame-accurate.** A stream copy can
