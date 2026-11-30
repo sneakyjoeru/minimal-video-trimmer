@@ -90,6 +90,7 @@ class MainWindow(QWidget):
         # bar sits ON TOP of the timeline, next to the markers it acts on
         self._set_transport(False)
         self._set_transport(False, keyframe=True)   # purple triangle
+        self._sync_buttons()                        # nothing loaded yet
         marker_bar = QHBoxLayout()
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
                   self.btn_undo):
@@ -397,7 +398,8 @@ class MainWindow(QWidget):
             p.drawPolygon(QPolygon([QPoint(9, 7), QPoint(22, 15), QPoint(9, 23)]))
         if keyframe:
             p.setBrush(QColor(168, 85, 247))
-            p.drawPolygon(QPolygon([QPoint(18, 3), QPoint(28, 3), QPoint(23, 10)]))
+            # flat base, apex up (owner 2026-11-30)
+            p.drawPolygon(QPolygon([QPoint(18, 10), QPoint(28, 10), QPoint(23, 2)]))
         p.end()
         return QIcon(pm)
 
@@ -514,7 +516,6 @@ class MainWindow(QWidget):
         self._wf = wf
         self.wave.set_sources(model, wf)
         self._sync_buttons()
-        self.btn_play.setEnabled(True)
         self.show_frame(0)
 
     # --- playback (PLAN step 6 engine) ------------------------------------------
@@ -683,10 +684,12 @@ class MainWindow(QWidget):
 
         poll = QTimer(self)
         poll.setInterval(200)
-        poll.timeout.connect(lambda: self.btn_finalize.setText(
-            f"Cancel ({pct_box[0]}%)"))
-        self.btn_finalize.setText("Cancel (0%)")
+        # progress belongs to the button that was pressed (a Precision cut used
+        # to write into the Keyframe button)
+        poll.timeout.connect(lambda: btn.setText(f"Cancel ({pct_box[0]}%)"))
+        btn.setText("Cancel (0%)")
         self._encoding = True
+        done_ok = False
         poll.start()
         try:
             out = finalize(self._wf.path, info, kept, encoder=key,
@@ -695,21 +698,33 @@ class MainWindow(QWidget):
                            keyframes=list(self._keyframes))
             self.setWindowTitle(f"Minimal Video Trimmer — done: {out}")
             self._mark_done(True)
+            done_ok = True            # keep the tick + "Done" for 3 s
         except FinalizeError as e:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Finalize", str(e))
         finally:
             poll.stop()
             self._encoding = False
-            btn.setText(label)
+            if not done_ok:
+                btn.setText(label)    # failure/cancel: restore the label now
+                self._mark_done(False)
             self._enc_cancel = False
             self._sync_buttons()
 
 
     def _sync_buttons(self):
-        on = bool(self._model and self._model.regions)
-        self.btn_finalize.setEnabled(on)
-        self.btn_precise.setEnabled(on)
+        """Enablement follows the loaded media: with no video open only
+        `Add file…` (and the GPU selector) work (owner 2026-11-30)."""
+        # a loaded model IS a loaded video (the waveform path is only needed
+        # once playback actually starts)
+        has_media = self._model is not None
+        for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
+                  self.btn_play, self.btn_play_kf):
+            b.setEnabled(has_media)
+        self.btn_undo.setEnabled(has_media and bool(self._undo))
+        cuttable = bool(has_media and self._model and self._model.regions)
+        self.btn_finalize.setEnabled(cuttable)
+        self.btn_precise.setEnabled(cuttable)
 
     # --- marker buttons (PLAN step 4: two-marker region flow) ------------------
     def closeEvent(self, ev):

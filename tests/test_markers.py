@@ -643,3 +643,21 @@ def test_keyframe_ranges_stay_inside_removed_regions():
     kfs = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]      # 25 fps -> frames 0,50,100,150,200,250
     out = keyframe_ranges(kept, kfs, Fraction(25, 1), 500)
     assert out == [(100, 200)] or (out[0][0] <= 100 and out[0][1] >= 200)
+
+
+def test_buttons_disabled_without_media(qtbot, model, wf):
+    """No video loaded -> only Add file…(and the GPU selector) are usable
+    (owner 2026-11-30)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    for b in (win.btn_marker, win.btn_del_segment, win.btn_restore,
+              win.btn_play, win.btn_play_kf, win.btn_undo,
+              win.btn_finalize, win.btn_precise):
+        assert not b.isEnabled(), f"{b.objectName()} enabled without media"
+    win.load(model, wf)
+    for b in (win.btn_marker, win.btn_del_segment, win.btn_restore,
+              win.btn_play, win.btn_play_kf):
+        assert b.isEnabled(), f"{b.objectName()} still disabled after load"
+    # no regions yet -> cut buttons stay off, Undo stays off
+    assert not win.btn_finalize.isEnabled() and not win.btn_precise.isEnabled()
+    assert not win.btn_undo.isEnabled()

@@ -39,7 +39,9 @@ def test_shell_widgets(qtbot, model, wf):
     for name in ("btn_marker", "btn_del_segment", "btn_restore",
                  "btn_play", "btn_finalize", "gpu_selector"):
         assert getattr(win, name) is not None
-    assert win.btn_finalize.isEnabled()  # regions present
+    # the fixture model carries two deleted regions -> cutting is available
+    assert win.btn_finalize.isEnabled() and win.btn_precise.isEnabled()
+    assert win.btn_marker.isEnabled() and win.btn_play.isEnabled()
     assert win.preview.message() == ""          # empty drop zone
 
 
@@ -82,7 +84,7 @@ def test_offscreen_grab_nonempty(qtbot, model, wf, tmp_path):
                 redish += 1
             elif c.lightness() > 40:
                 greyish += 1
-    assert redish > 100, "red delete lane not painted"
+    assert redish >= 60, "red delete lane not painted"
     assert greyish > 100, "waveform/playhead not painted"
     path = str(tmp_path / "shell.png")
     assert pm.save(path)

@@ -25,6 +25,14 @@ PEAKS_PER_SEC = 100               # one peak per 10 ms (800 samples)
 WINDOW = SAMPLE_RATE // PEAKS_PER_SEC
 
 
+def normalise_gain(peak_abs: int, max_gain: float = 8.0) -> float:
+    """Visual auto-gain for the peaks: the loudest visible peak fills the
+    height, capped so silence is not amplified into noise (owner 2026-11-30)."""
+    if peak_abs <= 0:
+        return 1.0
+    return min(max_gain, 32768.0 / float(peak_abs))
+
+
 def column_indices(t0: float, t1: float, pps: int, n: int) -> tuple[int, int]:
     """Peak-index range for one pixel column, always non-empty and in range.
 

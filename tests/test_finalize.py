@@ -220,3 +220,30 @@ def test_precision_cut_keeps_source_settings_and_shrinks(info, tmp_path):
     ov = next(x for x in streams(out) if x["codec_type"] == "video")
     for key in ("codec_name", "width", "height", "r_frame_rate", "pix_fmt"):
         assert ov.get(key) == sv.get(key), f"{key} not preserved: {ov.get(key)} != {sv.get(key)}"
+
+
+def test_both_cut_buttons_show_busy_then_done(qtbot, info, kept, monkeypatch):
+    """Each cut button gets the hourglass while working and a tick + "Done"
+    for 3 s afterwards — for the keyframe AND the precision button
+    (owner question 2026-11-30)."""
+    import array
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    from app.model import TrimModel
+    monkeypatch.setattr("app.finalize.finalize",
+                        lambda *a, **k: a[0] + ".trim.mkv")
+    model = TrimModel(info.fps, info.duration_frames,
+                      [Region(100, 150, 0, True)])
+    wf = Waveform(array.array("h", [1000] * 100), 100, FIXTURE)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    for btn, other, label in ((win.btn_finalize, win.btn_precise, "Keyframe cut"),
+                              (win.btn_precise, win.btn_finalize, "Precision cut")):
+        btn.click()
+        assert btn.text() == "Done", f"{label}: no Done state ({btn.text()})"
+        assert not btn.icon().isNull(), f"{label}: no tick icon"
+        assert other.text() in ("Keyframe cut", "Precision cut"), \
+            "the other button must not be touched"
+        win._reset_busy_buttons()
+        assert btn.text() == label and btn.icon().isNull()

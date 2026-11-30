@@ -12,7 +12,7 @@ from PySide6.QtGui import (QBrush, QColor, QLinearGradient, QPainter,
 from PySide6.QtWidgets import QWidget, QSizePolicy
 
 from ..model import TRACK_COLORS, TrimModel
-from ..waveform import Waveform, column_indices
+from ..waveform import Waveform, column_indices, normalise_gain
 
 MIN_SPAN = 0.02  # 20 ms zoom clamp (PLAN §3)
 LANE_ALPHA = 88  # QColor.setAlpha(88) — "half-transparent"
@@ -364,6 +364,8 @@ class WaveformWidget(QWidget):
             bots: list[tuple[float, float]] = []
             mins = self._wf.mins
             maxs = self._wf.maxs
+            raw: list[tuple[int, int, int]] = []
+            peak_abs = 0
             for x in range(w):
                 t0 = self.x_to_time(x)            # SOURCE seconds
                 t1 = self.x_to_time(x + 1)
@@ -374,8 +376,12 @@ class WaveformWidget(QWidget):
                 else:                             # v1 cache: mirror magnitudes
                     hi = max(peaks[i0:i1])
                     lo = -hi
-                tops.append((x, h_mid - hi / 32768.0 * amp))
-                bots.append((x, h_mid - lo / 32768.0 * amp))
+                raw.append((x, hi, lo))
+                peak_abs = max(peak_abs, abs(hi), abs(lo))
+            gain = normalise_gain(peak_abs)
+            for x, hi, lo in raw:
+                tops.append((x, h_mid - (hi * gain) / 32768.0 * amp))
+                bots.append((x, h_mid - (lo * gain) / 32768.0 * amp))
             if tops:
                 path = QPainterPath()
                 path.moveTo(tops[0][0], tops[0][1])
