@@ -661,3 +661,47 @@ def test_buttons_disabled_without_media(qtbot, model, wf):
     # no regions yet -> cut buttons stay off, Undo stays off
     assert not win.btn_finalize.isEnabled() and not win.btn_precise.isEnabled()
     assert not win.btn_undo.isEnabled()
+
+
+def test_middle_drag_pans_zoomed_timeline(qtbot, model, wf):
+    """Middle-button drag pans at any position, without moving the playhead
+    (owner 2026-11-30)."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    w = WaveformWidget()
+    qtbot.addWidget(w)
+    w.resize(800, 200)
+    w.set_sources(model, wf)
+    w.set_view(5.0, 10.0)
+    w.show()
+    w.set_playhead(7.0)
+    before_view, before_head = w.view, w.playhead_sec
+    QTest.mousePress(w, Qt.MiddleButton, Qt.NoModifier, QPoint(600, 120))
+    for dx in (580, 560, 540):
+        QTest.mouseMove(w, QPoint(dx, 120))
+    QTest.mouseRelease(w, Qt.MiddleButton, Qt.NoModifier, QPoint(540, 120))
+    assert w.view[0] > before_view[0], "middle drag must pan forward"
+    assert w.span == pytest.approx(5.0, abs=0.01), "zoom must not change"
+    assert w.playhead_sec == before_head, "middle drag must not seek"
+
+
+def test_left_drag_does_not_add_marker(qtbot, model, wf):
+    """A left drag pans/scrubs; it must never drop a marker (owner 2026-11-30)."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 520)
+    win.load(model, wf)
+    win.show()
+    w = win.wave
+    QTest.mousePress(w, Qt.LeftButton, Qt.NoModifier, QPoint(600, 120))
+    for dx in (580, 560, 540):
+        QTest.mouseMove(w, QPoint(dx, 120))
+    QTest.mouseRelease(w, Qt.LeftButton, Qt.NoModifier, QPoint(540, 120))
+    assert win._markers == [], "a drag ended with a marker"
+    # a drag that turns into a double-click must not drop one either
+    QTest.mousePress(w, Qt.LeftButton, Qt.NoModifier, QPoint(500, 120))
+    QTest.mouseMove(w, QPoint(460, 120))
+    QTest.mouseDClick(w, Qt.LeftButton, Qt.NoModifier, QPoint(460, 120))
+    assert win._markers == [], "double-click during a drag dropped a marker"

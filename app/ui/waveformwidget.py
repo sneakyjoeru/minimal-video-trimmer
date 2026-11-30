@@ -72,6 +72,8 @@ class WaveformWidget(QWidget):
         self._marker_xs: list[float] = []      # paint-time x of each marker
         self._cut_points: list[float] = []     # where a keyframe cut lands (s)
         self._drag_marker: int | None = None   # marker being dragged by its grip
+        self._press_x: float | None = None     # where the left press started
+        self._dragged = False                  # left drag happened since press
         self._pan_armed = False                # button held: drag = pan
         self._pan_origin_x = 0.0
         self._pan_origin_view: tuple[float, float] = (0.0, 0.0)
@@ -246,6 +248,12 @@ class WaveformWidget(QWidget):
     def mousePressEvent(self, ev):
         if self._wf is None:
             return
+        if ev.button() == Qt.MiddleButton:
+            # middle-drag pans the zoomed view from anywhere (owner 2026-11-30)
+            self._pan_armed = True
+            self._pan_origin_x = float(ev.position().x())
+            self._pan_origin_view = self._view
+            return
         if ev.button() == Qt.RightButton:
             # right-click a region: delete it / restore it (owner 2026-11-29)
             self.region_right_clicked.emit(
@@ -264,14 +272,14 @@ class WaveformWidget(QWidget):
                     else:
                         self._drag_marker = i
                     return
+        self._press_x = x
+        self._dragged = False
         px = self.time_to_x(self._playhead_sec)
         if abs(x - px) <= 8:
             self._drag_seek = True          # grabbed the playhead: scrub it
         else:
-            # click seeks; moving with the button held PANS the zoomed view
-            # (owner 2026-11-29: "allow dragging timeline left or right")
-            self.set_playhead(self.x_to_time(x))
-            self.seek_requested.emit(self._frame_at_x(x))
+            # a press does NOT move the playhead: a click (release without
+            # movement) seeks, a drag only pans (owner 2026-11-30)
             self._drag_seek = False
             self._pan_armed = True
             self._pan_origin_x = x
@@ -281,6 +289,8 @@ class WaveformWidget(QWidget):
         if self._wf is None or self._model is None:
             return
         x = float(ev.position().x())
+        if self._press_x is not None and abs(x - self._press_x) >= 3:
+            self._dragged = True          # this gesture is a drag, not a click
         if self._drag_marker is not None:
             self._drag_marker_move(x)
         elif self._drag_seek:
@@ -300,15 +310,30 @@ class WaveformWidget(QWidget):
         if self._drag_marker is not None:
             self._drag_marker = None
             self.markers_settled.emit()
+        was_click = (self._pan_armed and not self._dragged
+                     and self._press_x is not None)
+        click_x = self._press_x
         self._drag_seek = False
         self._pan_armed = False
         self._drag_pan_origin_x = None
+        # the gesture is over: a later double-click starts from this state
+        self._dragged = False
+        self._press_x = None
+        if was_click and click_x is not None:
+            # only a single click (no movement) moves the playhead
+            self.set_playhead(self.x_to_time(click_x))
+            self.seek_requested.emit(self._frame_at_x(click_x))
 
     def mouseDoubleClickEvent(self, ev):
-        """Double-click drops a marker at that position (owner 2026-11-29)."""
+        """Double-click drops a marker — but a DRAG must never create one
+        (owner 2026-11-30)."""
         if self._wf is None or self._model is None or ev.button() != Qt.LeftButton:
             return
-        self.marker_add_requested.emit(self._frame_at_x(float(ev.position().x())))
+        x = float(ev.position().x())
+        if self._dragged or (self._press_x is not None
+                             and abs(x - self._press_x) >= 4):
+            return                        # it was a drag/pan, not a double-click
+        self.marker_add_requested.emit(self._frame_at_x(x))
 
     def wheelEvent(self, ev: QWheelEvent):
         if self._wf is None or self._model is None:

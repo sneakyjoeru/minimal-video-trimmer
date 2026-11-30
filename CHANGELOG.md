@@ -2,6 +2,14 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.15 — 2026-11-30
+
+### Changed
+- **Only a single click moves the playhead.** Pressing and dragging no longer
+  sets the position: a drag pans the zoomed view (left or middle button) and
+  nothing else, a click seeks, and a clean double-click drops a marker.
+- Middle-button drag pans the timeline from anywhere.
+
 ## v1.0.14 — 2026-11-30
 
 ### Changed
