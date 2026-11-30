@@ -2,6 +2,15 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.14 — 2026-11-30
+
+### Changed
+- **Nothing but `Add file…` is active until a video is open**: Set marker,
+  Delete/Restore region, both play buttons, Undo and both cut buttons are
+  disabled without media (the GPU selector stays usable).
+- **Waveform peaks are auto-gained**: the loudest peak in view fills the lane
+  (capped at 8×) so quiet material is readable at any zoom.
+
 ## v1.0.13 — 2026-11-30
 
 ### Changed

@@ -220,13 +220,16 @@ class MainWindow(QWidget):
         import threading
         self._keyframes = []
         self._kf_result = None
+        self._kf_live: list[float] = []        # filled while ffprobe runs
 
         def work():
             try:
-                from ..keyframes import load_keyframe_seconds
-                self._kf_result = load_keyframe_seconds(path)
+                from ..keyframes import iter_keyframe_seconds
+                for t in iter_keyframe_seconds(path):
+                    self._kf_live.append(t)
+                self._kf_result = sorted(set(self._kf_live))
             except Exception:                      # noqa: BLE001
-                self._kf_result = []
+                self._kf_result = sorted(set(self._kf_live))
         threading.Thread(target=work, daemon=True).start()
         self._kf_timer = QTimer(self)
         self._kf_timer.setInterval(200)
@@ -234,6 +237,10 @@ class MainWindow(QWidget):
         self._kf_timer.start()
 
     def _kf_poll(self):
+        # draw with whatever is scanned so far; stop when the scan is complete
+        if self._kf_live:
+            self._keyframes = sorted(set(self._kf_live))
+            self.refresh_cut_preview()
         if self._kf_result is None:
             return
         self._kf_timer.stop()

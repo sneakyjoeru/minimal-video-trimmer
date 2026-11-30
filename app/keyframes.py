@@ -6,8 +6,43 @@ keeps the list and steps through it. Errors/absent ffprobe -> empty list
 """
 from __future__ import annotations
 
+import subprocess
+
 from . import subproc
 from .probe import _resolve
+
+
+def iter_keyframe_seconds(path: str):
+    """Yield keyframe timestamps AS ffprobe finds them.
+
+    The old version waited for the whole file to be scanned before any marker
+    appeared (owner 2026-11-30: "takes quite a while before they're rendered").
+    Streaming lets the purple cut markers fill in progressively.
+    """
+    ffprobe = _resolve("ffprobe")
+    try:
+        p = subproc.popen(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-skip_frame", "nokey", "-show_entries", "frame=pts_time",
+             "-of", "csv=p=0", path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return
+    try:
+        for raw in p.stdout:
+            text = raw.decode(errors="replace").strip()
+            if not text:
+                continue
+            try:
+                yield float(text.split(",")[0])
+            except ValueError:
+                continue
+    finally:
+        try:
+            p.stdout.close()
+            p.wait(timeout=5)
+        except Exception:                      # noqa: BLE001
+            pass
 
 
 def load_keyframe_seconds(path: str) -> list[float]:
