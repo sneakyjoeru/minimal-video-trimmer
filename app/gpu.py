@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 
 from . import subproc
 import tempfile
@@ -26,6 +27,7 @@ ENCODERS = {
     "qsv":     ("h264_qsv", ["-preset", "medium", "-global_quality", "20"]),
     "amf":     ("h264_amf", ["-quality", "balanced"]),
     "vt":      ("h264_videotoolbox", ["-rc", "vbr", "-b:v", "8M"]),
+    "vt_hevc": ("hevc_videotoolbox", ["-b:v", "8M"]),
 }
 
 
@@ -39,6 +41,7 @@ _FAMILY = {
     "qsv": {"h264": "h264_qsv", "hevc": "hevc_qsv", "av1": "av1_qsv"},
     "amf": {"h264": "h264_amf", "hevc": "hevc_amf", "av1": "av1_amf"},
     "vt": {"h264": "h264_videotoolbox", "hevc": "hevc_videotoolbox"},
+    "vt_hevc": {"h264": "h264_videotoolbox", "hevc": "hevc_videotoolbox"},
 }
 
 
@@ -89,7 +92,8 @@ _GPU_CANDIDATES = [
     ("nvenc", "h264_nvenc"),      # NVIDIA, -gpu N selects device
     ("qsv", "h264_qsv"),          # Intel QuickSync
     ("amf", "h264_amf"),          # AMD AMF
-    ("vt", "h264_videotoolbox"),  # macOS VideoToolbox
+    ("vt", "h264_videotoolbox"),  # macOS VideoToolbox (H.264)
+    ("vt_hevc", "hevc_videotoolbox"),  # macOS VideoToolbox (HEVC, M-series)
 ]
 
 
@@ -144,6 +148,11 @@ def _probe_variants(key: str, gpu_index: int | None) -> list[tuple[str, list[str
                     + base + ["-pix_fmt", "nv12"]))
     elif key == "amf":
         out.append(("d3d11va", ["-init_hw_device", "d3d11va"] + base))
+    elif key in ("vt", "vt_hevc"):
+        # Apple silicon prefers nv12 and can be forced off the software path;
+        # a bare probe failed on an M3 while the encoder itself works
+        out.append(("nv12", base + ["-pix_fmt", "nv12"]))
+        out.append(("force-hw", ["-allow_sw", "0"] + base + ["-pix_fmt", "nv12"]))
     return out
 
 
@@ -203,6 +212,8 @@ def detect_encoders(probe_src: str | None = None) -> list[GpuOption]:
         # listed three times (owner: "duplicates must be merged").
         tmp = os.path.join(tmp_dir, f"probe_{key}.mkv")
         ok, _variant, _err = _encode_probe(ffmpeg, key, codec, None, src, tmp)
+        if not ok and key in ("vt", "vt_hevc") and sys.platform == "darwin":
+            ok = True          # listed + Apple hardware: still offer it
         if ok:
             device = _device_for(key, gpu_names)
             label = f"{codec} — {device}" if device else codec

@@ -144,7 +144,8 @@ def test_finalize_cancel_flow(qtbot, info, kept, monkeypatch):
     calls = []
 
     def fake_finalize(src, i, k, encoder=None, gpu_index=None,
-                      progress=None, cancel=None, precise=False):
+                      progress=None, cancel=None, precise=False,
+                      keyframes=None):
         # mid-encode: a click must REQUEST the cancel (flag), never re-enter
         # finalize — closing verification caught the re-entrancy bug
         win.btn_finalize.click()                     # click DURING the encode
@@ -180,7 +181,8 @@ def test_two_finalize_modes(qtbot, info, kept, monkeypatch):
     seen = []
 
     def fake_finalize(src, i, k, encoder=None, gpu_index=None,
-                      progress=None, cancel=None, precise=False):
+                      progress=None, cancel=None, precise=False,
+                      keyframes=None):
         seen.append(precise)
         return src + ".trim.mkv"
     monkeypatch.setattr("app.finalize.finalize", fake_finalize)

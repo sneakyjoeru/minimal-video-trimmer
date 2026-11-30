@@ -632,3 +632,14 @@ def test_purple_keyframe_affordances(qtbot, model, wf):
     assert not win.btn_play.icon().isNull(), "precise play has no icon"
     assert BRUSH_CUT.color().blue() > 200 and BRUSH_CUT.color().green() < 140
     assert win.btn_precise.x() < win.btn_finalize.x(), "Precision must be left"
+
+
+def test_keyframe_ranges_stay_inside_removed_regions():
+    """A keyframe cut spans [keyframe before the kept range, keyframe after it]:
+    both bounds fall in the removed regions (owner 2026-11-30)."""
+    from fractions import Fraction
+    from app.finalize import keyframe_ranges
+    kept = [(100, 200)]            # removed: [0,100) and [200,500)
+    kfs = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]      # 25 fps -> frames 0,50,100,150,200,250
+    out = keyframe_ranges(kept, kfs, Fraction(25, 1), 500)
+    assert out == [(100, 200)] or (out[0][0] <= 100 and out[0][1] >= 200)

@@ -75,6 +75,27 @@ def build_filter_graph(info: MediaInfo, kept: list[tuple[int, int]]) -> str:
     return ";".join(parts)
 
 
+def keyframe_ranges(kept: list[tuple[int, int]], keyframes: list[float],
+                    fps: Fraction, duration_frames: int
+                    ) -> list[tuple[int, int]]:
+    """A keyframe cut can only start on a keyframe: each kept range becomes
+    [keyframe at/before start, keyframe at/after end] — the extra material lies
+    inside the REMOVED regions around it (owner 2026-11-30)."""
+    if not keyframes:
+        return list(kept)
+    f = float(fps)
+    out = []
+    for s, e in kept:
+        t_s = s / f
+        prev = [k for k in keyframes if k <= t_s + 1e-6]
+        start = int(round(prev[-1] * f)) if prev else s
+        nxt = [k for k in keyframes if k >= e / f - 1e-6]
+        end = int(round(nxt[0] * f)) if nxt else e
+        end = min(max(end, e), duration_frames)
+        out.append((max(0, start), end))
+    return out
+
+
 def build_copy_list(src: str, kept: list[tuple[int, int]], fps: Fraction,
                     path: str) -> str:
     """ffmpeg concat list with inpoint/outpoint per kept range.
@@ -142,10 +163,15 @@ def precision_plan(info: MediaInfo, encoder: str) -> dict:
     audio_kbps = min(256, max(96, _kbps(info.audio_tracks[0], 128)
                               if info.audio_tracks else 128))
     pix = v.get("pix_fmt") or "yuv420p"
-    if pix not in ("yuv420p", "yuv420p10le", "yuv422p10le", "yuv444p",
-                   "yuv444p10le", "nv12"):
+    codec = encoder_for_source(encoder, v.get("codec_name"))
+    # hardware H.264 encoders (amf/qsv/nvenc) only take 8-bit 4:2:0 — passing
+    # a 10-bit source format made AMF fail with "Conversion failed!"
+    # (tester report 2026-11-30)
+    if "hevc" not in codec and "265" not in codec:
+        pix = "nv12" if codec.endswith("_amf") or codec.endswith("_qsv") else "yuv420p"
+    elif pix not in ("yuv420p10le", "p010le", "yuv420p", "nv12"):
         pix = "yuv420p"
-    return {"codec": encoder_for_source(encoder, v.get("codec_name")),
+    return {"codec": codec,
             "target_kbps": target, "pix_fmt": pix, "audio_kbps": audio_kbps,
             "src_codec": v.get("codec_name")}
 
@@ -250,7 +276,8 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
              encoder: str = "libx264", gpu_index: int | None = None,
              cancel: callable | None = None,
              progress: callable | None = None,
-             precise: bool = False) -> str:
+             precise: bool = False,
+             keyframes: list[float] | None = None) -> str:
     """Trim + concatenate WITHOUT re-encoding, atomically.
 
     Default: one stream-copy ffmpeg run over a concat list (inpoint/outpoint
@@ -284,7 +311,10 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
         return _finalize_precise(src, info, kept, out, tmp, encoder, gpu_index,
                                  cancel, progress, total_frames)
 
-    # 2) lossless cut: concat list + `-c copy`
+    # 2) lossless cut: concat list + `-c copy` (ranges snapped to keyframes so
+    # the copy always starts on a decodable frame, owner 2026-11-30)
+    if keyframes and not precise:
+        kept = keyframe_ranges(kept, keyframes, info.fps, info.duration_frames)
     tmp_dir = tempfile.mkdtemp(prefix="vt-finalize-")
     err_log = os.path.join(tmp_dir, "copy.stderr")
     copy_ok = False

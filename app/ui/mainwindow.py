@@ -371,7 +371,7 @@ class MainWindow(QWidget):
         self.show_frame(f)
 
     @staticmethod
-    def _transport_icon(playing: bool, purple: bool = False) -> "QIcon":
+    def _transport_icon(playing: bool, keyframe: bool = False) -> "QIcon":
         """Play/pause drawn with QPainter: font glyphs (\u25b6/\u23f8) render
         inconsistently across platforms and looked broken (owner 2026-11-29)."""
         from PySide6.QtCore import QPoint, Qt as _Qt
@@ -382,12 +382,17 @@ class MainWindow(QWidget):
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(_Qt.NoPen)
-        p.setBrush(QColor(168, 85, 247) if purple else QColor(235, 235, 235))
+        # the regular white transport glyph; the keyframe button adds a small
+        # purple triangle at its top-right (owner 2026-11-30)
+        p.setBrush(QColor(235, 235, 235))
         if playing:
-            p.drawRect(9, 7, 4, 16)
-            p.drawRect(17, 7, 4, 16)
+            p.drawRect(8, 8, 4, 15)
+            p.drawRect(15, 8, 4, 15)
         else:
-            p.drawPolygon(QPolygon([QPoint(10, 6), QPoint(24, 15), QPoint(10, 24)]))
+            p.drawPolygon(QPolygon([QPoint(9, 7), QPoint(22, 15), QPoint(9, 23)]))
+        if keyframe:
+            p.setBrush(QColor(168, 85, 247))
+            p.drawPolygon(QPolygon([QPoint(18, 3), QPoint(28, 3), QPoint(23, 10)]))
         p.end()
         return QIcon(pm)
 
@@ -453,7 +458,7 @@ class MainWindow(QWidget):
 
     def _set_transport(self, playing: bool, keyframe: bool = False):
         btn = self.btn_play_kf if keyframe else self.btn_play
-        btn.setIcon(self._transport_icon(playing, purple=keyframe))
+        btn.setIcon(self._transport_icon(playing, keyframe=keyframe))
         btn.setIconSize(QSize(22, 22))
         if keyframe:
             btn.setToolTip("Pause keyframe preview  (Space: precision)" if playing
@@ -509,17 +514,13 @@ class MainWindow(QWidget):
 
     # --- playback (PLAN step 6 engine) ------------------------------------------
     def _keyframe_ranges(self):
-        """kept ranges expanded back to the keyframe a stream copy starts at."""
+        """kept ranges expanded to the keyframes a stream copy really uses —
+        the extra material sits inside the removed regions around them."""
         if self._model is None or not self._keyframes:
             return None
-        fps = float(self._model.fps)
-        out = []
-        for s, e in self._model.kept_ranges():
-            t = float(self._model.frame_to_seconds(s))
-            kf = max((k for k in self._keyframes if k <= t + 1e-6), default=None)
-            start = s if kf is None else min(s, int(round(kf * fps)))
-            out.append((start, e))
-        return out
+        from ..finalize import keyframe_ranges
+        return keyframe_ranges(self._model.kept_ranges(), self._keyframes,
+                               self._model.fps, self._model.duration_frames)
 
     def _on_play_keyframe(self):
         """Preview the keyframe cut: segments begin at the preceding keyframe."""
@@ -685,7 +686,8 @@ class MainWindow(QWidget):
         try:
             out = finalize(self._wf.path, info, kept, encoder=key,
                            gpu_index=idx, progress=_prog,
-                           cancel=lambda: self._enc_cancel, precise=precise)
+                           cancel=lambda: self._enc_cancel, precise=precise,
+                           keyframes=list(self._keyframes))
             self.setWindowTitle(f"Minimal Video Trimmer — done: {out}")
             self._mark_done(True)
         except FinalizeError as e:

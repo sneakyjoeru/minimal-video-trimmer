@@ -2,6 +2,26 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.11 — 2026-11-30
+
+### Fixed
+- **AMF/hardware H.264 re-encode failed** (“Conversion failed!”) when the source
+  was 10-bit or a non-8-bit format: hardware H.264 encoders now always get
+  `nv12`/`yuv420p`, and 10-bit is only requested for HEVC encoders.
+- **Keyframe cut ranges are keyframe-bounded.** Each kept span starts on the
+  keyframe at/just before it and ends on the keyframe at/after it — that extra
+  material falls inside the removed regions around the clip — and the same
+  ranges drive the keyframe preview play button, so preview equals result.
+
+## v1.0.10 — 2026-11-30
+
+### Fixed
+- **macOS hardware encoding on Apple silicon.** The encoder list now includes
+  `hevc_videotoolbox` alongside `h264_videotoolbox` (M-series do both in
+  hardware), the VideoToolbox probes try `-pix_fmt nv12` and `-allow_sw 0`,
+  and the entries are offered whenever ffmpeg reports the encoder on macOS —
+  a sandboxed probe failing no longer hides working hardware.
+
 ## v1.0.9 — 2026-11-29
 
 ### Fixed
