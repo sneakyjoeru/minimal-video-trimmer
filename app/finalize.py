@@ -178,7 +178,16 @@ def _kbps(stream: dict, default: int) -> int:
     return k if k >= 8 else default
 
 
-def precision_plan(info: MediaInfo, encoder: str) -> dict:
+def _available_encoders() -> set[str]:
+    from .gpu import _encoder_names
+    try:
+        return _encoder_names(_resolve("ffmpeg"))
+    except Exception:                          # noqa: BLE001
+        return set()
+
+
+def precision_plan(info: MediaInfo, encoder: str,
+                   available: set[str] | None = None) -> dict:
     """What the re-encode should keep from the source (owner 2026-11-29).
 
     - same codec family (H.264 stays H.264, HEVC stays HEVC) via the selected
@@ -197,6 +206,14 @@ def precision_plan(info: MediaInfo, encoder: str) -> dict:
                               if info.audio_tracks else 128))
     pix = v.get("pix_fmt") or "yuv420p"
     codec = encoder_for_source(encoder, v.get("codec_name"))
+    # the ffmpeg build may not carry the matching generation (an AV1 source on
+    # a build without av1_nvenc): fall back to the vendor's H.264, never to a
+    # codec that does not exist (tester report 2026-11-30)
+    names = available if available is not None else _available_encoders()
+    if names and codec not in names:
+        from .gpu import _FAMILY
+        vendor_h264 = _FAMILY.get(encoder, {}).get("h264")
+        codec = vendor_h264 if vendor_h264 in names else "libx264"
     # hardware H.264 encoders (amf/qsv/nvenc) only take 8-bit 4:2:0 — passing
     # a 10-bit source format made AMF fail with "Conversion failed!"
     # (tester report 2026-11-30)

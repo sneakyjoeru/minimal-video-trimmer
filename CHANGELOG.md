@@ -2,6 +2,14 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.16 — 2026-11-30
+
+### Fixed
+- **Precision cut on codecs the encoder generation lacks** (e.g. an AV1 source
+  on an ffmpeg without `av1_nvenc`): the plan is now checked against the
+  encoders this ffmpeg actually has and falls back to the vendor's H.264
+  instead of asking for a codec that does not exist.
+
 ## v1.0.15 — 2026-11-30
 
 ### Changed
