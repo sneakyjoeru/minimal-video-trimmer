@@ -96,6 +96,19 @@ secondary selectable). One source tree, portable app per OS (Windows/macOS/Linux
 - Very large sources are limited by disk/IO rather than by the app: the
   waveform is decoded once and cached in a temp dir that is removed on exit.
 
+## Windows build — always from the NAS
+
+The unpacked Windows build lives **only** on the NAS share:
+
+```
+D:\Programs\minimal-video-trimmer        (NAS: /volume1/Data/Programs/minimal-video-trimmer)
+```
+
+Every Windows release is unpacked there (owner rule 2026-11-30): copy the zip's
+`minimal-video-trimmer/` contents into that folder, keep `_internal/` beside the
+exe, and refresh `VERSION.txt` with the tag + zip sha256. Do not unpack it on a
+local disk.
+
 ## Per-OS build (from this source tree)
 
 Production contract: the app requires ffmpeg/ffprobe in PATH on the user
