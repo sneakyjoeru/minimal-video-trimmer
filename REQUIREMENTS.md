@@ -29,15 +29,15 @@ combining segments into 1 video file, preserving audio tracks for each segment.
 - Plan with deepseek 4 pro API; if questions arise after planning, ask the owner before proceeding.
 - Every hour of work: spawn a deepseek flash 4.1 subagent to inspect the job and alignment to
   goals, and correct the main flow.
-- Tests can be done on n150w (Windows box, 192.168.0.17, ssh alias `n150w`).
+- Tests can be done on a Windows test machine (Windows box, (internal address), ssh alias `a Windows test machine`).
 - Inspect similar solutions before creating one from scratch.
 
 ## Environment facts (measured 2026-11-27)
 
-- Dev repo: `/volume1/Data/Distr/Agentic/video-trimmer` (NAS, git; canonical source tree).
-- Dev container (NAS dsh-web): Debian 12, Python 3.11.2 + pip, Node 24, git; NO ffmpeg, NO display,
+- Dev repo: `the source tree` (the source tree host, git; canonical source tree).
+- Dev container (the source tree host dsh-web): Debian 12, Python 3.11.2 + pip, Node 24, git; NO ffmpeg, NO display,
   NO PySide6 yet. Headless Qt testing via `QT_QPA_PLATFORM=offscreen` is the plan for GUI logic.
-- n150w: Windows test box, ffmpeg expected in PATH (verify).
+- a Windows test machine: Windows test box, ffmpeg expected in PATH (verify).
 - Mac reachable via ssh alias `mac` (for the macOS build later).
 - ffmpeg GPU encoders: NVIDIA `h264_nvenc`/`h265_nvenc`, Intel `h264_qsv`, AMD `h264_amf`
   (and `-hwaccel` decoders); availability depends on the ffmpeg build in PATH on each OS.
