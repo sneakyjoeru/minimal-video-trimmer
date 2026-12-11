@@ -65,29 +65,33 @@ def test_track_names_fall_back_to_position(tmp_path):
                                                              "Track 2"]
 
 
-def test_waveform_mixes_every_track(four, monkeypatch):
-    """One loud track plus three quieter ones must sum in the peaks: the old
-    single-track map drew only the loudest source."""
-    mixed = waveform.extract_peaks(four)
-    # single-track pass: pretend the file has one audio stream
-    monkeypatch.setattr(waveform, "_audio_count", lambda p: 1)
-    single = waveform.extract_peaks(four)
-    assert max(mixed.maxs) > max(single.maxs) * 1.2
-    assert abs(mixed.duration_sec - 4.0) < 0.3
+def test_waveform_covers_every_track(four):
+    """The old single-map waveform drew track 0 alone; now every track keeps
+    its own envelope, quiet ones included (owner 2026-12-11)."""
+    wf = waveform.extract_peaks(four)
+    assert len(wf.tracks) == 4
+    p0 = max(wf.tracks[0].maxs)
+    p1 = max(wf.tracks[1].maxs)
+    assert p0 > 0 and p1 > 0
+    assert p0 > p1 * 1.5          # 0.5 vs 0.25 source volumes stay visible
+    assert abs(wf.duration_sec - 4.0) < 0.3
 
 
 def test_mix_caps_at_six_tracks(seven, monkeypatch):
-    captured = {}
+    """Seven audio tracks: six lanes are decoded in parallel, the seventh is
+    dropped (owner: peaks rendered to up to 6 tracks)."""
+    captured = []
     orig = waveform.subproc.popen
 
     def fake_popen(argv, **kw):
-        captured["argv"] = argv
+        captured.append(argv)
         return orig(argv, **kw)
 
     monkeypatch.setattr(waveform.subproc, "popen", fake_popen)
     wf = waveform.extract_peaks(seven)
-    fc = captured["argv"][captured["argv"].index("-filter_complex") + 1]
-    assert "amix=inputs=6" in fc          # 7 streams -> six mixed
+    maps = sorted(a[a.index("-map") + 1] for a in captured)
+    assert maps == [f"0:a:{k}" for k in range(6)]
+    assert len(wf.tracks) == 6
     assert abs(wf.duration_sec - 4.0) < 0.3
 
 
@@ -138,6 +142,48 @@ def test_merge_graph_sums_and_limits(four):
     assert "alimiter=limit=0.98[mixout]" in graph
     assert argv.count("[mixout]") == 1
     assert "-c:a:0" in argv and "-c:a:1" not in argv
+
+
+def test_waveform_has_one_lane_per_track(four, tmp_path):
+    """The timeline draws up to six tracks at once (owner 2026-12-11): every
+    audio track gets its own peaks, name and lane."""
+    import shutil
+    from app.waveform import load_waveform
+    wf = waveform.extract_peaks(four)
+    assert len(wf.tracks) == 4
+    assert [t.name for t in wf.tracks] == ["Desktop", "Game", "Mic", "Discord"]
+    assert all(len(t.mins) == len(t.maxs) > 0 for t in wf.tracks)
+    # the sidecar keeps the lanes: a second open must not lose them
+    src = str(tmp_path / "four2.mkv")
+    shutil.copy(four, src)
+    again = load_waveform(src)
+    assert len(again.tracks) == 4
+    assert [t.name for t in again.tracks] == ["Desktop", "Game", "Mic",
+                                              "Discord"]
+
+
+def test_widget_draws_one_lane_per_track(qtbot, four):
+    from app.model import TrimModel
+    from app.ui.waveformwidget import WaveformWidget
+    info = probe(four)
+    wf = waveform.extract_peaks(four)
+    w = WaveformWidget()
+    qtbot.addWidget(w)
+    w.resize(978, 150)
+    w.set_sources(TrimModel(info.fps, info.duration_frames, []), wf)
+    w.show()
+    qtbot.waitExposed(w)
+    w.update()
+    qtbot.wait(120)
+    img = w.grab().toImage()
+    content = w.height() - w.BADGE_STRIP
+    lane_h = content / 4
+    seen = set()
+    for i in range(4):
+        y = int(w.BADGE_STRIP + lane_h * (i + 0.5))
+        seen.add(img.pixelColor(w.width() // 2, y).name())
+    # four lanes of different colour families must be visible at once
+    assert len(seen) >= 3, seen
 
 
 def test_dialog_lists_track_names(qtbot, four):
