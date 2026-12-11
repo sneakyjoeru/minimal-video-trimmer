@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 from fractions import Fraction
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QTimer, Qt, Signal
 from PySide6.QtCore import QSize
 from PySide6.QtGui import QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtWidgets import (
+    QLineEdit,QComboBox, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
 from ..audio import AudioTrack
@@ -23,6 +24,85 @@ def _settings():
     no file is written next to the executable (owner 2026-11-29)."""
     from PySide6.QtCore import QSettings
     return QSettings("live.sneakyjoe", "MinimalVideoTrimmer")
+
+
+class PlayButton(QPushButton):
+    """Play/pause with a long-press: holding it for half a second plays the
+    keyframe preview instead (owner 2026-11-30)."""
+
+    long_pressed = Signal()
+
+    HOLD_MS = 500
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._hold = QTimer(self)
+        self._hold.setSingleShot(True)
+        self._hold.setInterval(self.HOLD_MS)
+        self._hold.timeout.connect(self._fire_long)
+        self.long_fired = False
+
+    def _fire_long(self):
+        self.long_fired = True
+        self.long_pressed.emit()
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self.long_fired = False
+            self._hold.start()
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        self._hold.stop()
+        super().mouseReleaseEvent(ev)      # Qt emits `clicked` itself
+
+
+def cut_preview_points(model, keyframes) -> list[float]:
+    """Where a keyframe cut really starts/stops, as drawn by the purple
+    triangles. Derived from `keyframe_ranges` so the picture can never disagree
+    with the actual cut, and every point lies INSIDE a removed span (owner
+    2026-12-03: "keyframes to start and stop at must all be inside deleted
+    regions")."""
+    if model is None:
+        return []
+    kfs = sorted(keyframes or [])
+    fps = float(model.fps)
+    dur = int(getattr(model, "duration_frames", 0) or 0)
+
+    def _deleted_frame(fr: int) -> bool:      # ranges below are FRAMES
+        return bool(model.is_deleted(int(fr)))
+
+    if not kfs:
+        # scan still running: show the edge RIGHT AWAY, just inside the removed
+        # span; it snaps to the real keyframe when the scan arrives
+        out: list[float] = []
+        for s, e in model.kept_ranges():
+            if s / fps > 0.05:
+                out.append(round(max(0.0, s / fps - 0.35), 3))
+            if e < dur:
+                out.append(round(e / fps + 0.35, 3))
+        return sorted(set(out))
+
+    from ..finalize import keyframe_ranges, unremovable_regions
+    kept_by_cut = unremovable_regions(
+        getattr(model, "regions", []), model.kept_ranges(), kfs,
+        model.fps, dur)
+
+    def _kept_by_cut(fr: int) -> bool:
+        return any(a <= fr < b for a, b in kept_by_cut)
+
+    pts: set[float] = set()
+    for s, e in keyframe_ranges(model.kept_ranges(), kfs, model.fps, dur):
+        # a boundary inside a removal the fast cut cannot remove gets NO
+        # triangle — the red hatch explains that span instead
+        if s > 0 and _deleted_frame(s) and not _kept_by_cut(s):
+            pts.add(round(s / fps, 6))
+        # only a boundary that IS a removed frame gets a triangle: an end that
+        # fell back to the kept edge has no keyframe there and must not be
+        # drawn as if it had one (owner report 2026-12-03)
+        if e < dur and _deleted_frame(e) and not _kept_by_cut(e):
+            pts.add(round(e / fps, 6))
+    return sorted(pts)
 
 
 class MainWindow(QWidget):
@@ -64,6 +144,39 @@ class MainWindow(QWidget):
         self.btn_del_segment.setObjectName("btn_del_segment")
         self.btn_restore = QPushButton("Restore region")
         self.btn_restore.setObjectName("btn_restore")
+        # time popup: ABOVE the timeline, on the playhead's x (owner 2026-12-01)
+        self.time_popup = None          # created on first show, see _ensure_popup
+        self._POPUP_QSS = ("background: rgba(35,35,38,235); color: #f0f0f0;"
+                           " border-radius: 4px; padding: 2px 6px;")
+        self._popup_hide = QTimer(self)
+        self._popup_hide.setSingleShot(True)
+        self._popup_hide.setInterval(250)
+        self._popup_hide.timeout.connect(self._maybe_hide_time_popup)
+
+
+        # async still extraction (worker -> attribute -> poll), one per source
+        self._still_gen = 0
+        self._still_target = None
+        self._still_result = None
+        self._still_thread = None
+        self._still_timer = QTimer(self)
+        self._still_timer.setInterval(60)
+        self._still_timer.timeout.connect(self._still_poll)
+        self._still_timer.start()
+
+        self._play_mode = "normal"
+        self._respawning = False
+        self._space_fired = False
+        self._space_timer = QTimer(self)
+        self._space_timer.setSingleShot(True)
+        self._space_timer.setInterval(500)      # hold Space -> keyframe preview
+        self._space_timer.timeout.connect(self._space_long_pressed)
+
+        self.time_entry = QLineEdit()
+        self.time_entry.setObjectName("time_entry")
+        self.time_entry.setPlaceholderText("h:mm:ss.mmm")
+        self.time_entry.setFixedWidth(120)
+        self.time_entry.setEnabled(False)
         self.btn_install = QPushButton("Install ffmpeg")
         self.btn_install.setObjectName("btn_install")
         self.btn_undo = QPushButton("Undo")
@@ -75,41 +188,39 @@ class MainWindow(QWidget):
         self.btn_precise = QPushButton("Precision cut")
         self.btn_precise.setObjectName("btn_precise")
         self.btn_precise.setEnabled(False)
-        self.btn_play = QPushButton()
-        self.btn_play_kf = QPushButton()
-        self.btn_play_kf.setObjectName("btn_play_kf")
+        self.btn_play = PlayButton()
         self.btn_play.setObjectName("btn_play")
         self.btn_play.setFixedWidth(44)
-        self.btn_play_kf.setFixedWidth(44)
         self.btn_play.setEnabled(False)
         self.gpu_selector = QComboBox()
         self.gpu_selector.setObjectName("gpu_selector")
         self.gpu_selector.setMinimumWidth(280)      # device names were cut off
         self.gpu_selector.setMinimumHeight(28)
+        self.gpu_selector.currentIndexChanged.connect(self._save_encoder)
         self.gpu_selector.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToContents)
 
         # bar sits ON TOP of the timeline, next to the markers it acts on
         self._set_transport(False)
-        self._set_transport(False, keyframe=True)   # purple triangle
         self._sync_buttons()                        # nothing loaded yet
         marker_bar = QHBoxLayout()
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
-                  self.btn_undo, self.btn_install):
+                  self.btn_undo):
             marker_bar.addWidget(b)
-        marker_bar.addStretch(1)
+        marker_bar.addWidget(self.time_entry)      # type a time to jump there
+        marker_bar.addStretch(1)            # Install ffmpeg on the far right
+        marker_bar.addWidget(self.btn_install)
 
         # keyboard belongs to the app, not the buttons: Qt would otherwise
         # treat Space as "click the focused button" and arrows as focus moves
         # (owner 2026-11-29: Space set a marker, arrows switched buttons)
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
                   self.btn_undo, self.btn_install, self.btn_play,
-                  self.btn_play_kf, self.btn_finalize, self.btn_precise):
+                  self.btn_finalize, self.btn_precise):
             b.setFocusPolicy(Qt.NoFocus)
         self.preview.btn_add.setFocusPolicy(Qt.NoFocus)
         buttons = QHBoxLayout()
         buttons.addWidget(self.btn_play)
-        buttons.addWidget(self.btn_play_kf)
         buttons.addStretch(1)
         buttons.addWidget(QLabel("GPU:"))
         buttons.addWidget(self.gpu_selector)
@@ -117,9 +228,18 @@ class MainWindow(QWidget):
         buttons.addWidget(self.btn_finalize)     # keyframe cut (instant)
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(4)             # tight gaps between the rows only;
+        # the default window margins stay, so the buttons keep their distance
+        # from the window border (owner 2026-12-03)
         layout.addWidget(self.preview, 3)
         layout.addLayout(marker_bar)
         layout.addWidget(self.wave, 1)
+        # the timeline keeps a compact, fixed band: extra window height goes to
+        # the preview instead of leaving dead space above/below the peaks
+        # FIXED band height: a stretchy widget left leftover space above and
+        # below the clamped peaks (owner 2026-12-03: "still too much wasted
+        # space"). A fixed height means the preview takes every extra pixel.
+        self.wave.setFixedHeight(150)
         layout.addLayout(buttons)
 
         self.btn_marker.setToolTip("Set marker at the playhead  (X / S / I)")
@@ -129,25 +249,33 @@ class MainWindow(QWidget):
         self.btn_restore.setToolTip(
             "Restore that span for playback and the final cut")
         self.btn_undo.setToolTip("Undo the last timeline change  (Ctrl+Z)")
+        self.time_entry.setToolTip(
+            "Jump the playhead to a time — paste a copied playhead time here "
+            "(h:mm:ss.mmm, hours supported). Enter applies it.")
         self.btn_install.setToolTip(
             "Download the newest portable ffmpeg/ffprobe into this app's folder "
             "(no admin rights, the system PATH is not modified)")
         self.btn_play.setToolTip(
-            "Play / pause as a PRECISION cut will do it — frame-accurate  (Space)")
-        self.btn_play_kf.setToolTip(
-            "Play as a KEYFRAME cut will do it — each kept segment starts at the "
-            "keyframe before the cut, so you hear/see what the instant cut keeps")
-        self.btn_play_kf.clicked.connect(self._on_play_keyframe)
+            "Play / pause (Space) — frame-accurate. HOLD for half a second to "
+            "play the KEYFRAME cut preview instead: each kept segment starts at "
+            "the keyframe before the cut, showing what the instant cut keeps.")
+        self.btn_play.long_pressed.connect(self._on_play_keyframe)
+        self.btn_play.clicked.connect(self._on_play_clicked)
         self.wave.marker_add_requested.connect(self._set_marker_at)
+        self.wave.playhead_hover_changed.connect(self._on_playhead_hover)
+        self.wave.timecode_clicked.connect(self._copy_playhead_time)
+        self.time_entry.returnPressed.connect(self._jump_to_typed_time)
         self.btn_finalize.setToolTip(
             "Keyframe cut (instant): stream copy, no re-encode — every stream "
             "keeps the source parameters. Cuts snap to the nearest keyframe "
             "(the previous I-frame), so a fraction of a second can shift.")
         self.btn_precise.setToolTip(
-            "Precision cut: re-encodes the video with the selected encoder and "
-            "every audio track to AAC 256k, so cuts land exactly on the marked "
-            "frame. Slower and it changes the source's encoding parameters; "
-            "use the keyframe cut when speed and untouched quality matter.")
+            "Precision cut: re-encodes the video with the selected encoder, so "
+            "cuts land exactly on the marked frame. Keeps the source's codec "
+            "family, resolution, fps and container and caps the video bitrate "
+            "below it; each audio track keeps its codec where possible (exotic "
+            "ones fall back to AAC 256k). Slower — use the keyframe cut when "
+            "speed and untouched quality matter.")
         self.wave.setToolTip(
             "Click/drag to seek · wheel to zoom · drag left/right to pan")
         self.setFocusPolicy(Qt.StrongFocus)
@@ -163,8 +291,7 @@ class MainWindow(QWidget):
         self.btn_del_segment.clicked.connect(self._on_delete_segment)
         self.btn_restore.clicked.connect(self._on_restore_region)
         self.btn_undo.clicked.connect(self.undo)
-        self.btn_install.clicked.connect(self._on_install_ffmpeg)
-        self.btn_play.clicked.connect(self._on_play)
+        self.btn_install.clicked.connect(self._on_install_clicked)
         self.btn_finalize.clicked.connect(self._on_finalize)
         self.btn_precise.clicked.connect(self._on_precise)
         self._engine = None                      # PlaybackEngine, step 6
@@ -210,6 +337,7 @@ class MainWindow(QWidget):
 
     def _fill_gpu_options(self, opts):
         label = self.gpu_selector.currentText()
+        want = _settings().value("encoder/key") or ""
         self.gpu_selector.clear()
         for opt in opts:
             self.gpu_selector.addItem(opt.label, opt)
@@ -218,7 +346,14 @@ class MainWindow(QWidget):
             self.gpu_selector.addItem(GpuOption("libx264", "CPU (libx264)", None).label,
                                       GpuOption("libx264", "CPU (libx264)", None))
         idx = self.gpu_selector.findText(label)
+        if idx < 0 and want:                    # restore the last choice
+            for i in range(self.gpu_selector.count()):
+                data = self.gpu_selector.itemData(i)
+                if data is not None and getattr(data, "key", "") == want:
+                    idx = i
+                    break
         self.gpu_selector.setCurrentIndex(max(0, idx))
+        self._save_encoder()
 
     def start_keyframe_scan(self, path: str):
         """Keyframe times power the pink cut markers; scanned in the background
@@ -243,10 +378,8 @@ class MainWindow(QWidget):
         self._kf_timer.start()
 
     def _kf_poll(self):
-        # draw with whatever is scanned so far; stop when the scan is complete
-        if self._kf_live:
-            self._keyframes = sorted(set(self._kf_live))
-            self.refresh_cut_preview()
+        # the scan fills _kf_live silently; the triangles are drawn only when
+        # the complete list is known (owner 2026-12-01)
         if self._kf_result is None:
             return
         self._kf_timer.stop()
@@ -254,23 +387,20 @@ class MainWindow(QWidget):
         self.refresh_cut_preview()
 
     def refresh_cut_preview(self):
-        """Where a keyframe cut starts: the keyframe at/just before each kept
-        range (ffmpeg's copy behaviour)."""
+        """Purple triangles at the keyframes the instant cut uses, plus the red
+        hatch on removals the fast cut cannot remove."""
         if self._model is None or self.wave is None:
             return
-        if not self._keyframes:
-            self.wave.set_cut_preview([])
-            return
-        pts = []
-        for s, _e in self._model.kept_ranges():
-            if s <= 0:
-                continue
-            t = float(self._model.frame_to_seconds(s))
-            snap = max((k for k in self._keyframes if k <= t + 1e-6),
-                       default=None)
-            if snap is not None:
-                pts.append(snap)
-        self.wave.set_cut_preview(pts)
+        self.wave.set_cut_preview(cut_preview_points(self._model,
+                                                     self._keyframes))
+        spans = []
+        if self._keyframes:
+            from ..finalize import unremovable_regions
+            spans = unremovable_regions(self._model.regions,
+                                        self._model.kept_ranges(),
+                                        self._keyframes, self._model.fps,
+                                        self._model.duration_frames)
+        self.wave.set_unremovable_regions(spans)
 
     def start_waveform(self, path: str):
         """Analyse audio in the background and draw it as it arrives."""
@@ -313,7 +443,8 @@ class MainWindow(QWidget):
             self._on_wave_done(wf)
 
     def _on_wave_peaks(self, wf: Waveform):
-        self._wf = Waveform(wf.peaks, wf.peaks_per_sec, wf.path or self._wf.path)
+        self._wf = Waveform(wf.peaks, wf.peaks_per_sec, wf.path or self._wf.path,
+                            wf.mins, wf.maxs, wf.tracks)
         if self._model is not None:
             # set_peaks keeps the user's zoom/pan: a streamed snapshot used to
             # reset the view to the whole file (owner: "setting 2 markers
@@ -350,7 +481,19 @@ class MainWindow(QWidget):
         self.load(model)
         self.start_waveform(path)
         self.start_gpu_detect()     # background, after the UI + file are up
-        self.start_keyframe_scan(path)   # feeds the keyframe-cut preview
+        # timeline navigation has priority: the keyframe scan and the update
+        # check wait until the waveform is ready (owner 2026-12-01)
+        # parented single-shot timers: a static QTimer.singleShot outlived the
+        # window in tests and faulted on a deleted widget (2026-12-01)
+        self._kf_delay = QTimer(self)
+        self._kf_delay.setSingleShot(True)
+        self._kf_delay.timeout.connect(lambda: self.start_keyframe_scan(path))
+        if self.KF_ENABLED:
+            self._kf_delay.start(1500)
+        self._upd_delay = QTimer(self)
+        self._upd_delay.setSingleShot(True)
+        self._upd_delay.timeout.connect(self._maybe_start_update_check)
+        self._upd_delay.start(3000)
         self.show_frame(0)
         return model
 
@@ -453,8 +596,18 @@ class MainWindow(QWidget):
         other = self.btn_precise if btn is self.btn_finalize else self.btn_finalize
         other.setEnabled(False)
 
+    def _open_output_folder(self, path: str):
+        """Reveal the finished file in the system file manager."""
+        import os
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        folder = os.path.dirname(os.path.abspath(path))
+        if os.path.isdir(folder):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
     def _mark_done(self, ok: bool = True):
         btn = getattr(self, "_busy_button", None)
+        self._busy_done = bool(ok)
         if btn is None:
             return
         if ok:
@@ -468,6 +621,7 @@ class MainWindow(QWidget):
         QTimer.singleShot(3000, self._reset_busy_buttons)
 
     def _reset_busy_buttons(self):
+        self._busy_done = False
         if getattr(self, "_busy_button", None) is not None:
             return
         self.btn_finalize.setIcon(QIcon())
@@ -477,17 +631,18 @@ class MainWindow(QWidget):
         self._sync_buttons()
 
     def _set_transport(self, playing: bool, keyframe: bool = False):
-        btn = self.btn_play_kf if keyframe else self.btn_play
-        btn.setIcon(self._transport_icon(playing, keyframe=keyframe))
-        btn.setIconSize(QSize(22, 22))
-        if keyframe:
-            btn.setToolTip("Pause keyframe preview  (Space: precision)" if playing
-                           else "Play as a KEYFRAME cut will do it")
-            return
         self._playing = playing
-        self.btn_play.setIcon(self._transport_icon(playing))
+        self._keyframe_mode = keyframe and playing
+        self.btn_play.setIcon(self._transport_icon(playing, keyframe=keyframe))
         self.btn_play.setIconSize(QSize(22, 22))
-        self.btn_play.setToolTip("Pause  (Space)" if playing else "Play  (Space)")
+        if playing:
+            self.btn_play.setToolTip(
+                "Pause the KEYFRAME preview  (Space plays the precise result)"
+                if keyframe else "Pause  (Space)")
+        else:
+            self.btn_play.setToolTip(
+                "Play / pause (Space). HOLD for half a second for the keyframe "
+                "cut preview.")
 
     @property
     def audio(self) -> AudioTrack:
@@ -505,6 +660,14 @@ class MainWindow(QWidget):
         for opt in detect_encoders():
             self.gpu_selector.addItem(opt.label, opt)
         return self.gpu_selector.count()
+
+    def _save_encoder(self):
+        try:
+            opt = self.gpu_selector.currentData()
+            if opt is not None:                 # remembered across restarts
+                _settings().setValue("encoder/key", opt.key)
+        except (AttributeError, RuntimeError):
+            pass
 
     def selected_encoder(self):
         opt = self.gpu_selector.currentData()
@@ -529,17 +692,38 @@ class MainWindow(QWidget):
         self._wf = wf
         self.wave.set_sources(model, wf)
         self._sync_buttons()
+        if not getattr(self, "_update_started", False):
+            self._update_started = True
+            self._upd_delay = QTimer(self)
+            self._upd_delay.setSingleShot(True)
+            self._upd_delay.timeout.connect(self._maybe_start_update_check)
+            self._upd_delay.start(3000)
         self.show_frame(0)
 
     # --- playback (PLAN step 6 engine) ------------------------------------------
     def _keyframe_ranges(self):
-        """kept ranges expanded to the keyframes a stream copy really uses —
-        the extra material sits inside the removed regions around them."""
+        """Ranges the KEYFRAME preview plays — the same boundaries the instant
+        cut uses, i.e. the purple triangles.
+
+        Each segment runs [keyframe inside the preceding removal, keyframe
+        inside the following removal). The keyframes are strictly inside those
+        removals (a keyframe on a removal's far edge is never used), so a
+        segment can start early inside a deletion — that IS the preview — but it
+        can never run past the next triangle or swallow a whole removal
+        (owner 2026-12-03).
+        """
         if self._model is None or not self._keyframes:
             return None
         from ..finalize import keyframe_ranges
         return keyframe_ranges(self._model.kept_ranges(), self._keyframes,
                                self._model.fps, self._model.duration_frames)
+
+    def _on_play_clicked(self):
+        """A short click plays the precise result; a hold already acted."""
+        if getattr(self.btn_play, "long_fired", False):
+            self.btn_play.long_fired = False
+            return
+        self._on_play()
 
     def _on_play_keyframe(self):
         """Preview the keyframe cut: segments begin at the preceding keyframe."""
@@ -554,13 +738,26 @@ class MainWindow(QWidget):
         info = _probe(self._wf.path)
         w = max(2, round(self.PREVIEW_H * info.width / max(1, info.height) / 2) * 2)
         self._engine = PlaybackEngine(self._wf.path, self._model, width=w,
-                                      height=self.PREVIEW_H, ranges=ranges)
+                                      height=self.PREVIEW_H, ranges=ranges,
+                                      keyframe_mode=True)
         self._engine.playhead.connect(self._on_engine_playhead)
-        # start where the playhead is (owner 2026-11-29); inside a removed
-        # span, resume at the next kept segment
-        f = self._playhead_frame()
-        start = next((s for s, e in ranges if s <= f < e),
-                     next((s for s, e in ranges if s > f), ranges[0][0]))
+        self._engine.state_changed.connect(self._on_engine_state)
+        # start where the playhead (= the last marker set) is; inside a removed
+        # span, resume at the next kept segment (owner 2026-11-30)
+        f = self._play_start_frame()
+        seg = next(((s, e) for s, e in ranges if s <= f < e), None)
+        if seg is None:
+            seg = next(((s, e) for s, e in ranges if s > f), ranges[0])
+        # Start ON THE KEYFRAME the instant cut starts on — the preview must
+        # mimic the final file, whose first frame is that keyframe (owner
+        # 2026-12-03: "keyframe playback starts at marker, not at keyframe").
+        start = seg[0]
+        if seg[1] - start < 2:                  # degenerate tail: next segment
+            nxt = next(((s0, e0) for s0, e0 in ranges if s0 > seg[1] - 2), None)
+            if nxt is not None:
+                start = nxt[0]
+        self._show_still(start)
+        self._play_mode = "keyframe"
         self._engine.play(start)
         self.audio.load(self._wf.path)
         self.audio.play_at(self._frame_ms(start))
@@ -568,6 +765,12 @@ class MainWindow(QWidget):
 
     def _on_play(self):
         if self._model is None:
+            return
+        # nothing kept -> say so before anything else (this used to spin the
+        # engine with start >= end: black picture, sound, hung UI, 2026-11-30)
+        if not self._model.kept_ranges():
+            self.preview.set_message(
+                "Nothing left to play — every region is deleted (Restore region)")
             return
         if not self._wf or not self._wf.path or not os.path.isfile(self._wf.path):
             return                      # no real source on disk: nothing to pipe
@@ -578,6 +781,7 @@ class MainWindow(QWidget):
             self._engine.stop()
             self.audio.stop()
             self._set_transport(False)
+            self._play_mode = "normal"      # explicit pause = back to normal
             return
         if self._engine is None:
             from ..probe import probe as _probe
@@ -590,6 +794,8 @@ class MainWindow(QWidget):
             self._engine = PlaybackEngine(self._wf.path, self._model,
                                           width=w, height=self.PREVIEW_H)
             self._engine.playhead.connect(self._on_engine_playhead)
+        self._engine.state_changed.connect(self._on_engine_state)
+        self._play_mode = "normal"
         start = self._play_start_frame()
         # show the frame immediately: the pipe can take a moment on a deep seek
         self._show_still(start)
@@ -616,6 +822,27 @@ class MainWindow(QWidget):
         if self._model is None or not self._model.fps:
             return 0.0
         return float(frame) * 1000.0 / float(self._model.fps)
+
+    def _on_engine_state(self, state: str):
+        """Keep the transport icon in sync with the mode that is playing.
+
+        `play()` emits stopped→playing on every respawn, which used to drop the
+        keyframe (pause) icon back to the normal one mid-preview (owner
+        2026-12-03).
+        """
+        if state == "playing":
+            self._set_transport(True,
+                                keyframe=self._play_mode == "keyframe")
+            return
+        if state in ("finished", "stopped"):
+            self.audio.stop()
+            self._set_transport(False)
+            # 'stopped' arrives ASYNCHRONOUSLY after every respawn too, so it
+            # must NEVER clear the mode — only a true finish does. The
+            # _respawning flag never covered this: the signal lands after the
+            # seek returns (owner 2026-12-03: triangle still missing).
+            if state == "finished":
+                self._play_mode = "normal"
 
     def _on_engine_playhead(self, frame: int):
         # this slot runs 25x/s during playback; an exception here used to kill
@@ -676,13 +903,30 @@ class MainWindow(QWidget):
 
     def _on_precise(self):
         """Precision cut: ask for the output format, then re-encode."""
+        if not self._encoding and self._open_done_output():
+            return                          # green tick up: reveal the file
+        # the button doubles as Cancel while an encode runs: a click here must
+        # request the cancel, never open the settings dialog again (owner
+        # 2026-12-01: "Cancel doesn't actually cancel")
+        if self._encoding:
+            self._enc_cancel = True
+            if getattr(self, "_busy_button", None) is not None:
+                self._busy_button.setText("Cancelling…")
+            return
         if self._model is None or not self._wf or not getattr(self._wf, "path", ""):
             return
         try:
             from ..probe import probe as _probe
             from .precise_dialog import PreciseCutDialog, store_values
             info = _probe(self._wf.path)
-            dlg = PreciseCutDialog(info, self)
+            # default the keyframe interval to the source's own GOP
+            kf_sec = 0.0
+            kfs = sorted(getattr(self, "_keyframes", []) or [])
+            if len(kfs) > 2:
+                gaps = sorted(b - a for a, b in zip(kfs, kfs[1:]) if b - a > 0.05)
+                if gaps:
+                    kf_sec = round(gaps[len(gaps) // 2], 1)
+            dlg = PreciseCutDialog(info, self, source_keyframe_sec=kf_sec)
             dlg.place_above(self.btn_precise)      # Render above the button
             if dlg.exec() != int(dlg.DialogCode.Accepted):
                 return
@@ -696,10 +940,22 @@ class MainWindow(QWidget):
 
     def _on_finalize(self):
         """Keyframe cut: instant stream copy, source parameters untouched."""
+        if self._open_done_output():
+            return
         self._run_finalize(precise=False)
+
+    def _open_done_output(self) -> bool:
+        """While the green tick is up, a click opens the finished file's folder
+        instead of starting another cut (owner 2026-11-30 / 2026-12-03)."""
+        if getattr(self, "_busy_done", False) and getattr(self, "_last_output", ""):
+            self._open_output_folder(self._last_output)
+            return True
+        return False
 
     def _run_finalize(self, precise: bool = False, settings: dict | None = None):
         """Write <name>.trim.<ext> (PLAN §5) with a visible busy/done state."""
+        if self._open_done_output():
+            return
         btn = self.btn_precise if precise else self.btn_finalize
         label = "Precision cut" if precise else "Keyframe cut"
         self._mark_busy(btn, label)
@@ -732,7 +988,10 @@ class MainWindow(QWidget):
         poll.setInterval(200)
         # progress belongs to the button that was pressed (a Precision cut used
         # to write into the Keyframe button)
-        poll.timeout.connect(lambda: btn.setText(f"Cancel ({pct_box[0]}%)"))
+        def _tick_text():
+            if not self._enc_cancel:          # once cancel is requested the
+                btn.setText(f"Cancel ({pct_box[0]}%)")   # label stays "Cancelling…"
+        poll.timeout.connect(_tick_text)
         btn.setText("Cancel (0%)")
         self._encoding = True
         done_ok = False
@@ -744,11 +1003,13 @@ class MainWindow(QWidget):
                            keyframes=list(self._keyframes),
                            settings=settings)
             self.setWindowTitle(f"Minimal Video Trimmer — done: {out}")
+            self._last_output = out
             self._mark_done(True)
             done_ok = True            # keep the tick + "Done" for 3 s
         except FinalizeError as e:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "Finalize", str(e))
+            if "cancelled" not in str(e).lower():
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "Finalize", str(e))
         finally:
             poll.stop()
             self._encoding = False
@@ -766,17 +1027,55 @@ class MainWindow(QWidget):
         # once playback actually starts)
         has_media = self._model is not None
         for b in (self.btn_marker, self.btn_del_segment, self.btn_restore,
-                  self.btn_play, self.btn_play_kf):
+                  self.btn_play):
             b.setEnabled(has_media)
         self.btn_undo.setEnabled(has_media and bool(self._undo))
         cuttable = bool(has_media and self._model and self._model.regions)
         self.btn_finalize.setEnabled(cuttable)
         self.btn_precise.setEnabled(cuttable)
+        if getattr(self, "time_entry", None) is not None:
+            self.time_entry.setEnabled(has_media)
+        if not has_media and getattr(self, "time_popup", None) is not None:
+            self.time_popup.hide()
 
     # --- marker buttons (PLAN step 4: two-marker region flow) ------------------
+    def eventFilter(self, obj, ev):
+        # the popup stays while the cursor is on it, and hides when it leaves
+        if obj is getattr(self, "time_popup", None):
+            if ev.type() == QEvent.Type.Enter:
+                self._popup_hide.stop()
+            elif ev.type() == QEvent.Type.Leave:
+                self._popup_hide.start()
+        return super().eventFilter(obj, ev)
+
     def closeEvent(self, ev):
+        for name in ("_kf_delay", "_upd_delay"):
+            t = getattr(self, name, None)
+            if t is not None:
+                t.stop()
+        try:
+            if self.time_popup is not None:
+                self.time_popup.hide()
+                self.time_popup.close()
+                self.time_popup.deleteLater()
+                self.time_popup = None
+        except (AttributeError, RuntimeError):
+            pass
         _settings().setValue("geometry", self.saveGeometry())
         super().closeEvent(ev)
+
+    def keyReleaseEvent(self, ev):
+        if ev.key() == Qt.Key.Key_Space and not ev.isAutoRepeat():
+            self._space_timer.stop()
+            if not getattr(self, "_space_fired", False):
+                self._on_play()             # a tap = normal play/pause
+            self._space_fired = False
+            return
+        super().keyReleaseEvent(ev)
+
+    def _space_long_pressed(self):
+        self._space_fired = True
+        self._on_play_keyframe()
 
     def keyPressEvent(self, ev):
         """PLAN §8 borrowed hotkeys: I/O markers, Del removes the region under
@@ -812,28 +1111,111 @@ class MainWindow(QWidget):
                 self._sync_buttons()
                 self.wave.update()
         elif ev.key() == Qt.Key.Key_Space:
-            self._on_play()
+            if ev.isAutoRepeat():
+                return
+            # hold Space for 0.5 s -> keyframe preview; a tap plays normally
+            self._space_fired = False
+            self._space_timer.start()
         else:
             super().keyPressEvent(ev)
 
+    def _scrub_cache(self, info):
+        """One cache per source; frames inside its window paint with no ffmpeg."""
+        from ..scrub_cache import ScrubCache
+        path = getattr(self._wf, "path", "")
+        if getattr(self, "_scrub_src", None) != path:
+            w = max(2, round(self.PREVIEW_H * info.width
+                             / max(1, info.height) / 2) * 2)
+            self._scrub = ScrubCache(path, w, self.PREVIEW_H,
+                                     float(self._model.fps) if self._model else 25.0)
+            self._scrub_src = path
+        return self._scrub
+
+    def _paint_rgb(self, raw: bytes, w: int, h: int) -> bool:
+        if not raw or w < 2 or h < 2 or len(raw) < w * h * 3:
+            return False
+        from PySide6.QtGui import QImage
+        self.preview.set_image(QImage(raw[:w * h * 3], w, h, w * 3,
+                                      QImage.Format.Format_RGB888))
+        return True
+
+    def _ensure_info(self):
+        """The source is probed ONCE per load — a probe spawn on every scrub
+        made timeline clicks feel slow (owner 2026-12-01)."""
+        if getattr(self, "_media_info", None) is None and self._wf is not None \
+                and getattr(self._wf, "path", ""):
+            from ..probe import probe
+            self._media_info = probe(self._wf.path)
+        return getattr(self, "_media_info", None)
+
     def _show_still(self, frame: int):
-        """Paint the frame at `frame` right away (no waiting for the pipe)."""
+        """Paint the frame at `frame` without ever blocking the GUI.
+
+        Cache hit paints instantly; a miss primes the scrub window and lets a
+        worker extract the exact frame, which the poll timer paints when done.
+        """
         if self._wf is None or not getattr(self._wf, "path", ""):
             return
         try:
-            from ..still import extract_still
-            from ..probe import probe as _probe
-            info = _probe(self._wf.path)
-            raw, w, h = extract_still(self._wf.path,
-                                      float(frame) / float(self._model.fps),
-                                      height=self.PREVIEW_H,
-                                      src_width=info.width, src_height=info.height)
-            if raw and w > 1 and h > 1:
-                from PySide6.QtGui import QImage
-                self.preview.set_image(QImage(raw, w, h, w * 3,
-                                              QImage.Format.Format_RGB888))
+            info = self._ensure_info()
+            if info is None:
+                return
+            seconds = float(frame) / float(self._model.fps)
+            if not self.SCRUB_ENABLED:
+                self._request_still(seconds, info)
+                return
+            cache = self._scrub_cache(info)
+            hit = cache.frame_at(seconds)
+            if self._paint_rgb(hit, cache.width, cache.height):
+                cache.prime(seconds)          # keep the next window warm
+                return
+            cache.prime(seconds)
+            self._request_still(seconds, info)
         except Exception:                              # noqa: BLE001
             pass
+
+    def _request_still(self, seconds: float, info):
+        """One worker extracts stills; only the NEWEST request is painted."""
+        import threading
+        self._still_gen += 1
+        self._still_target = (self._still_gen, seconds,
+                              info.width, info.height)
+        if self._still_thread is None or not self._still_thread.is_alive():
+            self._still_thread = threading.Thread(target=self._still_worker,
+                                                  daemon=True)
+            self._still_thread.start()
+
+    def _still_worker(self):
+        from ..still import extract_still
+        while True:
+            target = self._still_target
+            if target is None:
+                return
+            gen, seconds, src_w, src_h = target
+            try:
+                raw, w, h = extract_still(self._wf.path, seconds,
+                                          height=self.PREVIEW_H,
+                                          src_width=src_w, src_height=src_h)
+            except Exception:                          # noqa: BLE001
+                raw, w, h = b"", 0, 0
+            self._still_result = (gen, raw, w, h)
+            if self._still_target is target:
+                self._still_target = None
+
+    def _still_poll(self):
+        """GUI-side: paint the newest finished still (worker -> attr -> timer,
+        the pattern that avoids cross-thread signals)."""
+        if not self.isVisible():
+            return                          # window going away: never paint
+        result = getattr(self, "_still_result", None)
+        if not result:
+            return
+        gen, raw, w, h = result
+        if gen != getattr(self, "_still_gen", 0):
+            self._still_result = None          # stale, a newer seek happened
+            return
+        self._still_result = None
+        self._paint_rgb(raw, w, h)
 
     def seek_to_frame(self, frame: int):
         """Programmatic seek (playback engine, step 6): source frame -> playhead."""
@@ -849,15 +1231,27 @@ class MainWindow(QWidget):
         # widget already moved its own playhead; here we refresh the preview
         # (REQUIREMENTS "preview of current frame": seek while paused = one
         # debounced scrub — review #7: show_frame had no seek caller)
-        self.seek_to_frame(frame)
         if self._engine is not None and self._engine.state == "playing":
-            # PLAN §2 "seek while playing = kill + respawn at mapped time":
-            # play() kills the pipe and respawns at frame — and the preview
-            # keeps coming from the playback pipe (no second ffmpeg child,
-            # review #8 one-child contract)
-            self._engine.play(frame)
-            self.audio.play_at(self._frame_ms(frame))
+            # seek while playing: land on a frame the engine can actually play
+            # (keyframe mode has its own snapped ranges, and a seek into a
+            # removed span used to stall the video while the audio ran on —
+            # owner 2026-12-03)
+            target = self._engine.playable_frame(frame)
+            if target is None:                 # nothing playable ahead
+                self._engine.stop()
+                self.audio.stop()
+                self._set_transport(False)
+                self.seek_to_frame(frame)
+                return
+            self.seek_to_frame(target)         # playhead shows the real spot
+            self._respawning = True
+            try:
+                self._engine.play(target)
+            finally:
+                self._respawning = False
+            self.audio.play_at(self._frame_ms(target))
         else:
+            self.seek_to_frame(frame)
             self.show_frame(frame)
 
     def _on_set_marker(self):
@@ -888,6 +1282,7 @@ class MainWindow(QWidget):
         self._model.regions = regions
         self._markers = markers
         self.wave.set_markers(markers)
+        self.refresh_cut_preview()        # hatch/triangles follow the undo too
         self.wave.update()
         self._sync_buttons()
         self.btn_undo.setEnabled(bool(self._undo))
@@ -898,9 +1293,16 @@ class MainWindow(QWidget):
             self.preview.set_message("marker limit reached (256)")
             return
         self._snapshot()
+        if frame in self._markers:          # a marker already sits there
+            self._undo.pop()
+            return
         self._markers = sorted(self._markers + [frame])
+        self._normalise_regions()           # a marker inside a removal slices it
+        self.refresh_cut_preview()          # and the hatch must follow
         self.wave.set_markers(self._markers)
         self.btn_marker.setText("Set marker")
+        # a marker is a MARK, not a position change: the playhead stays where
+        # the user put it (owner 2026-11-30: playback follows the PLAYHEAD)
         self.wave.update()
 
     def _nearest_marker_span(self, frame: int) -> tuple[int, int] | None:
@@ -919,6 +1321,122 @@ class MainWindow(QWidget):
             return None
         return a, b
 
+    def _on_playhead_hover(self, near: bool):
+        if not near:
+            self._popup_suppressed = False    # moving away re-arms it
+        if near:
+            self._popup_hide.stop()
+            self._show_time_popup()
+        else:
+            self._popup_hide.start()          # 250 ms grace to reach the popup
+
+    def _show_time_popup_stub(self):
+        pass
+
+    def _hover_tick(self):
+        """Keeps the popup correct regardless of hover-signal delivery: shown
+        while the cursor is near the playhead, hidden (with grace) otherwise."""
+        if self._model is None:
+            return
+        try:
+            near = self.wave.near_playhead()
+        except Exception:                              # noqa: BLE001
+            return
+        if near:
+            self._popup_hide.stop()
+            self._show_time_popup()
+        elif self.time_popup is not None and self.time_popup.isVisible() \
+                and not self.time_popup.underMouse():
+            self._popup_hide.start()
+
+    PID_POPUP_ENABLED = os.environ.get("MVT_POPUP", "1") != "0"
+
+    def _ensure_popup(self):
+        if self.time_popup is None:
+            self.time_popup = QLabel(
+                self, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+            self.time_popup.setObjectName("time_popup")
+            self.time_popup.setStyleSheet(self._POPUP_QSS)
+            self.time_popup.setCursor(Qt.PointingHandCursor)
+            self.time_popup.setToolTip("Click to copy this time")
+            self.time_popup.installEventFilter(self)
+            self.time_popup.mousePressEvent = self._popup_pressed
+            self.time_popup.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        return self.time_popup
+
+    def _show_time_popup(self):
+        return                          # retired: the badge lives in the widget
+        if not self.PID_POPUP_ENABLED:
+            from ..timecode import format_timecode
+            self.preview.set_message(format_timecode(self.wave.playhead_sec))
+            return
+        if getattr(self, "_popup_suppressed", False):
+            return                            # just copied: don't re-popping
+        self._ensure_popup()
+        from ..timecode import format_timecode
+        self.time_popup.setText(format_timecode(self.wave.playhead_sec))
+        self.time_popup.adjustSize()
+        from PySide6.QtCore import QPoint
+        wave = self.wave
+        px = int(wave.time_to_x(wave.playhead_sec))
+        y = wave.mapToGlobal(QPoint(0, 0)).y() - self.time_popup.height() - 2
+        x = wave.mapToGlobal(QPoint(px, 0)).x() - self.time_popup.width() // 2
+        self.time_popup.setStyleSheet(self._POPUP_QSS)
+        self.time_popup.move(max(0, x), max(0, y))
+        self.time_popup.show()
+        self.time_popup.raise_()      # some platforms need this for tool windows
+
+    def _maybe_hide_time_popup(self):
+        if not self.PID_POPUP_ENABLED or self.time_popup is None:
+            return
+        if not self.time_popup.isVisible():
+            return
+        if self.time_popup.underMouse() or self.wave.near_playhead():
+            return
+        self.time_popup.hide()
+
+    def _popup_pressed(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        self._copy_playhead_time(self.wave.playhead_sec)
+        self._popup_suppressed = True         # don't pop up again instantly
+        self._animate_time_popup()
+
+    def _animate_time_popup(self):
+        """Brief confirmation after a copy: the popup hides at once.
+
+        The grow/fade animation on a tool window aborted Qt on Windows, so it
+        is deferred until it can be reimplemented safely (owner 2026-12-01).
+        """
+        self.time_popup.hide()
+
+    def _copy_playhead_time(self, seconds: float):
+        """The badge above the playhead copies the time in pasteable form."""
+        from PySide6.QtWidgets import QApplication
+        from ..timecode import format_timecode
+        text = format_timecode(seconds)
+        QApplication.clipboard().setText(text)
+        self.preview.set_message(f"copied {text}")
+        try:
+            self.wave.start_badge_anim()      # grow + fade, no instant re-show
+        except AttributeError:                           # noqa: BLE001
+            pass
+
+    def _jump_to_typed_time(self):
+        """Move the playhead to the time typed in the field (hours allowed)."""
+        from ..timecode import parse_timecode
+        if self._model is None:
+            return
+        seconds = parse_timecode(self.time_entry.text())
+        if seconds is None:
+            self.time_entry.setStyleSheet("border: 1px solid #d05050;")
+            return
+        self.time_entry.setStyleSheet("")
+        max_sec = float(self._model.duration_frames) / float(self._model.fps)
+        seconds = min(seconds, max_sec)
+        frame = int(round(seconds * float(self._model.fps)))
+        self._on_seek(frame)
+
     def _on_marker_moved(self, index: int, frame: int):
         """Drag handle below the ✕ moves that marker on the timeline."""
         ms = sorted(self._markers)
@@ -926,22 +1444,98 @@ class MainWindow(QWidget):
             return
         if not self._marker_dragging:
             self._marker_dragging = True
+            self._marker_drag_from = ms[index]   # region edges follow it
             self._snapshot()               # one undo step per drag
-        self._markers[index] = frame       # clamped between neighbours already
+        ms[index] = frame                  # the widget indexes the SORTED list
+        self._markers = ms                 # (writing an unsorted list replaced
+        self._marker_drag_to = frame       #  the WRONG marker, owner report)
         self.wave.update()
 
     def _on_markers_settled(self):
-        if self._marker_dragging:
-            self._marker_dragging = False
+        """Finish a marker drag: move the deletions with it; a drop ON a
+        neighbour (or within one frame) MERGES the two markers; a micro-drag
+        changes nothing (owner 2026-12-03)."""
+        if not self._marker_dragging:
+            return
+        self._marker_dragging = False
+        old = getattr(self, "_marker_drag_from", None)
+        new = getattr(self, "_marker_drag_to", None)
+        if old is None or self._model is None or new is None or new == old:
             self.wave.set_markers(self._markers)
+            self.refresh_cut_preview()
+            self._sync_buttons()
+            return
+        ms = sorted(set(self._markers))
+        if old in ms and new != old:       # settle without a move event: fix it
+            ms = [m for m in ms if m != old]
+            ms = sorted(set(ms + [new]))
+        others = [m for m in ms if m != new]
+        near = [m for m in others if abs(m - new) <= 1]
+        deleted = sorted((r.start, r.end) for r in self._model.regions
+                         if r.deleted)
+        if near:
+            # MERGE at the neighbour's position: the dragged marker disappears
+            at = near[0]
+            self._markers = sorted([m for m in others if m != at] + [at])
+            self._model.regions = [r for r in self._model.regions
+                                   if r.start != new and r.end != new]
+        else:
+            self._model.move_region_edges(old, new)
+            self._markers = sorted(others + [new])
+        self._rebuild_regions_from_markers(deleted)
+        self._normalise_regions()
+        self.wave.set_markers(self._markers)
+        self.refresh_cut_preview()
+        self._sync_buttons()
+
+    def _normalise_regions(self):
+        """Slice every deleted region at markers inside it, so each deleted
+        region spans exactly one interval between consecutive markers and every
+        edge is an existing marker (owner 2026-12-03: unexpected states after
+        marker moves)."""
+        if self._model is None:
+            return
+        from ..model import Region
+        ms = sorted(self._markers)
+        out = []
+        for r in self._model.regions:
+            if not r.deleted:
+                out.append(r)
+                continue
+            cuts = [m for m in ms if r.start < m < r.end]
+            bounds = [r.start] + cuts + [r.end]
+            for a, b in zip(bounds, bounds[1:]):
+                if b > a:
+                    out.append(Region(a, b, r.track, True))
+        self._model.regions = out
+
+    def _rebuild_regions_from_markers(self, deleted: list[tuple[int, int]]):
+        """Regions are exactly the spans between adjacent markers that were
+        removed before this change — never a floating or overlapping region."""
+        from ..model import Region
+        spans = list(zip(self._markers, self._markers[1:]))
+        rebuilt = []
+        for a, b in spans:
+            if any(da < b and a < db for da, db in deleted):
+                rebuilt.append(Region(a, b, 0, True))
+        self._model.regions[:] = rebuilt
 
     def _on_marker_close(self, index: int):
-        """The ✕ on top of a marker deletes exactly that marker."""
+        """The ✕ on top of a marker deletes exactly that marker — and the
+        deletions are rebuilt from the markers that remain, so no region can
+        keep an edge that is no longer a marker (owner 2026-12-03)."""
         ms = sorted(self._markers)
         if not (0 <= index < len(ms)):
             return
         self._snapshot()
+        deleted = sorted((r.start, r.end) for r in self._model.regions
+                         if r.deleted) if self._model is not None else []
         self._markers = [m for m in self._markers if m != ms[index]]
+        if self._model is not None:
+            self._rebuild_regions_from_markers(deleted)
+            self._normalise_regions()
+            self.refresh_cut_preview()
+            self._sync_buttons()
         self.wave.set_markers(self._markers)
         self.wave.update()
 
@@ -968,6 +1562,86 @@ class MainWindow(QWidget):
         self._markers = [m for m in self._markers if m != nearest]
         self.wave.set_markers(self._markers)
         self.wave.update()
+
+    UPDATE_ENABLED = os.environ.get("MVT_UPDATE", "1") != "0"
+    KF_ENABLED = os.environ.get("MVT_KF", "1") != "0"
+    SCRUB_ENABLED = os.environ.get("MVT_SCRUB", "1") != "0"
+
+    def _maybe_start_update_check(self):
+        if not self.UPDATE_ENABLED:
+            return
+        # never in a transient window: the worker lands back on a possibly
+        # deleted widget (access violation, 2026-12-01)
+        if not self.isVisible():
+            return
+        if not getattr(self, "_update_check_started", False):
+            self._update_check_started = True
+            self.start_update_check()
+
+    def start_update_check(self):
+        """Background check for a newer GitHub release (yellow button)."""
+        import threading
+        self._update_info = None
+        self._update_checked = False
+
+        def work():
+            from ..update import latest_release
+            self._update_info = latest_release()
+            self._update_checked = True
+        threading.Thread(target=work, daemon=True).start()
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(500)
+        self._update_timer.timeout.connect(self._update_poll)
+        self._update_timer.start()
+
+    def _update_poll(self):
+        if not self.isVisible():
+            return                      # window is going away
+        timer = getattr(self, "_update_timer", None)
+        if not self._update_checked:
+            return
+        if timer is not None:
+            timer.stop()
+        info = self._update_info
+        from ..update import is_newer
+        if not info or not is_newer(info.get("tag", "")):
+            return
+        self._pending_update = info
+        self.btn_install.setText(f"Update to {info['tag']}")
+        self.btn_install.setStyleSheet("color: #ffd23f;")   # yellow, not grey
+        self.btn_install.setToolTip(
+            f"{info['tag']} is available — the app closes, downloads the new "
+            "build and replaces its own files")
+        self.btn_install.setEnabled(True)
+
+    def _on_install_clicked(self):
+        info = getattr(self, "_pending_update", None)
+        if info:
+            self._start_self_update(info)
+        else:
+            self._on_install_ffmpeg()
+
+    def _start_self_update(self, info):
+        """Queue the update for when the app closes: the button reverts to the
+        Install-ffmpeg one immediately and the app keeps running (owner
+        2026-12-01: the updater must run after the app is closed)."""
+        try:
+            from ..update import queue_update
+            queue_update(info["url"])
+        except Exception as exc:                     # noqa: BLE001
+            self.preview.set_message(f"update failed: {exc}")
+        self._pending_update = None
+        self.btn_install.setText("Install ffmpeg")
+        self.btn_install.setStyleSheet("")
+        self.btn_install.setToolTip(
+            "Download the newest portable ffmpeg/ffprobe into this app's folder "
+            "(no admin rights, the system PATH is not modified)")
+        self.preview.set_message(
+            f"Update to {info['tag']} will be applied when the app closes")
+
+    def _quit_app(self):
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance().quit()
 
     def _on_install_ffmpeg(self):
         """Install a portable ffmpeg in the app folder (background thread)."""
@@ -1023,6 +1697,7 @@ class MainWindow(QWidget):
             return
         self._snapshot()
         self._model.set_span_deleted(*span, deleted=True)
+        self._normalise_regions()
         self._sync_buttons()
         self.refresh_cut_preview()
         self.wave.update()
@@ -1039,6 +1714,7 @@ class MainWindow(QWidget):
             return
         self._snapshot()
         self._model.set_span_deleted(*span, deleted=False)
+        self._normalise_regions()
         self._sync_buttons()
         self.refresh_cut_preview()
         self.wave.update()
@@ -1054,6 +1730,7 @@ class MainWindow(QWidget):
             return
         self._snapshot()
         self._model.set_span_deleted(*span, deleted=True)
+        self._normalise_regions()
         self._sync_buttons()
         self.refresh_cut_preview()
         self.wave.update()
