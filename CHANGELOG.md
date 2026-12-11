@@ -2,6 +2,16 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.71 — 2026-12-11
+
+### Added
+- **The waveform draws one lane per audio track** (up to six, decoded in
+  parallel): a 4-track OBS replay shows Desktop / Game / Mic / Discord
+  envelopes at once, each in its own colour and labelled with its name,
+  instead of a single blue band from track 0 alone. A single-track source
+  keeps the old one-lane look. The peaks cache (`.vwv` sidecar, v3) stores
+  every lane, so the second open stays instant.
+
 ## v1.0.70 — 2026-12-11
 
 ### Added
