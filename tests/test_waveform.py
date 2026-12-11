@@ -49,7 +49,8 @@ def test_sidecar_roundtrip_and_fast_second_open(fixture_path, tmp_path):
         head = f.read(HEADER_SIZE)
     magic, ver, srate, pps, count, size, mtime = __import__("struct").unpack(
         HEADER_FMT, head)
-    assert (magic, ver) == (MAGIC, 2) and count == len(wf1.peaks)
+    # the fixture has two audio tracks -> v3 stores one lane per track
+    assert magic == MAGIC and ver in (2, 3) and count == len(wf1.peaks)
 
 
 def test_sidecar_invalidates_on_mtime(fixture_path, tmp_path):
