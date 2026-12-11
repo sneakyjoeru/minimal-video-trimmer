@@ -559,6 +559,29 @@ def _err_text(err_path: str) -> str:
     return " | ".join(picked)[:500]
 
 
+def _audio_selection_changes(info: MediaInfo, settings: dict | None) -> bool:
+    """True when the precision settings ask for a different AUDIO stream set.
+
+    The no-cut shortcut copies the source byte-for-byte; that copy is right
+    for a plain trim, but in the precision pass it silently ignored the
+    dialog's track selection and merge — an uncut file "rendered" identical
+    to the source (owner report 2026-12-11: track checks arrived, the render
+    looked the same as before).
+    """
+    if not settings:
+        return False
+    sel = settings.get("audio_tracks")
+    tracks = list(range(len(info.audio_tracks)))
+    if sel is not None:
+        valid = [a for a in sel if 0 <= a < len(tracks)]
+        if len(valid) != len(tracks):
+            return True
+        tracks = valid
+    if settings.get("audio_merge") and len(tracks) > 1:
+        return True
+    return False
+
+
 def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
              encoder: str = "libx264", gpu_index: int | None = None,
              cancel: callable | None = None,
@@ -586,8 +609,10 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
     total_frames = sum(e - s for s, e in kept) or 1
     total_ms = int(total_frames * 1000 / float(info.fps)) or 1
 
-    # 1) nothing cut away -> byte-identical copy (identical parameters)
-    if kept == [(0, info.duration_frames)]:
+    # 1) nothing cut away -> byte-identical copy (identical parameters).
+    # The precision pass must NOT take this shortcut when it asks for a
+    # different audio stream set: the copy would ignore tracks/merge.
+    if kept == [(0, info.duration_frames)] and not (precise and _audio_selection_changes(info, settings)):
         if progress:
             progress(total_frames, total_frames)
         shutil.copyfile(src, tmp)
