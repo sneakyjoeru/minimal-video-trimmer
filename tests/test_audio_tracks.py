@@ -196,6 +196,53 @@ def test_widget_overlays_tracks_as_coloured_lines(qtbot, four):
     assert amber > 50, "Mic contour line missing"
 
 
+class _EmptyStream:
+    def read(self, n):
+        return b""
+
+    def close(self):
+        pass
+
+
+class _EmptyProc:
+    stdout = _EmptyStream()
+
+    def wait(self):
+        return 1
+
+    def poll(self):
+        return 1
+
+    def kill(self):
+        pass
+
+
+def test_fallback_recovers_when_track_threads_stay_empty(four, monkeypatch):
+    """All parallel children empty -> the single-process retry still draws a
+    waveform (owner report 2026-12-12: mac run showed nothing at all)."""
+    def fake_track(ffmpeg, src, idx, mins, maxs, lock, done):
+        done.set()
+
+    monkeypatch.setattr(waveform, "_read_track", fake_track)
+    wf = waveform.extract_peaks(four)
+    assert len(wf.tracks) == 1
+    assert len(wf.tracks[0].mins) > 0
+
+
+def test_fallback_raises_with_stderr_tail(four, monkeypatch):
+    import pytest
+
+    def fake_track(ffmpeg, src, idx, mins, maxs, lock, done):
+        done.set()
+
+    monkeypatch.setattr(waveform, "_read_track", fake_track)
+    monkeypatch.setattr(waveform.subproc, "popen",
+                        lambda argv, **kw: _EmptyProc())
+    with pytest.raises(RuntimeError) as ei:
+        waveform.extract_peaks(four)
+    assert "no audio" in str(ei.value)
+
+
 def test_dialog_lists_track_names(qtbot, four):
     from app.ui.precise_dialog import PreciseCutDialog, qsettings
     # a remembered selection from another video must not leak into this one's
