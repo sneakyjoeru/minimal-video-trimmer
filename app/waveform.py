@@ -23,6 +23,8 @@ HEADER_SIZE = struct.calcsize(HEADER_FMT)
 SAMPLE_RATE = 8000                # PLAN §3: -ar 8000
 PEAKS_PER_SEC = 100               # one peak per 10 ms (800 samples)
 WINDOW = SAMPLE_RATE // PEAKS_PER_SEC
+MAX_MIX_TRACKS = 6                # peaks consider at most six tracks (owner
+                                  # 2026-12-11: "peaks rendered to up to 6")
 
 
 def normalise_gain(peak_abs: int, max_gain: float = 8.0) -> float:
@@ -150,6 +152,38 @@ def load_waveform(src_path: str) -> Waveform:
 EMIT_EVERY = 200               # peaks per yield = 2 s of audio
 
 
+def _audio_count(src_path: str) -> int:
+    """Audio stream count: one cheap ffprobe pass (no packets, no decode)."""
+    try:
+        p = subproc.run([_resolve("ffprobe"), "-v", "error", "-select_streams",
+                         "a", "-show_entries", "stream=index",
+                         "-of", "csv=p=0", "-i", src_path],
+                        capture_output=True, text=True)
+        return len([ln for ln in p.stdout.splitlines() if ln.strip()])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 1
+
+
+def mix_args(idxs: list[int]) -> list[str]:
+    """ffmpeg args mapping the given audio tracks into ONE mono 8 kHz stream.
+
+    A 4-track OBS replay drew its waveform from track 0 alone ("Desktop"), so
+    the picture missed Game/Mic/Discord entirely (owner 2026-12-11). One track
+    keeps the old single-map path; the caller caps the list at
+    MAX_MIX_TRACKS.
+    """
+    if not idxs:
+        return ["-map", "0:a:0"]
+    if len(idxs) == 1:
+        return ["-map", f"0:a:{idxs[0]}"]
+    parts = [f"[0:a:{k}]aresample={SAMPLE_RATE},"
+             f"aformat=sample_fmts=s16:channel_layouts=mono[a{k}]"
+             for k in idxs]
+    parts.append("".join(f"[a{k}]" for k in idxs) +
+                 f"amix=inputs={len(idxs)}:duration=longest:normalize=0[mix]")
+    return ["-filter_complex", ";".join(parts), "-map", "[mix]"]
+
+
 def iter_peaks(src_path: str):
     """Stream peaks WHILE ffmpeg decodes: yields an `array('h')` that grows.
 
@@ -158,12 +192,13 @@ def iter_peaks(src_path: str):
     until the file has been read end to end (owner report 2026-11-28).
     """
     ffmpeg = _resolve("ffmpeg")
+    idxs = list(range(min(_audio_count(src_path), MAX_MIX_TRACKS)))
     # stderr to a FILE, never a pipe nobody drains (deadlock lesson from
     # finalize.py, 2026-11-27) — but keep the text for the no-audio case
     errf = tempfile.TemporaryFile()
     p = subproc.popen(
-        [ffmpeg, "-nostdin", "-v", "error", "-i", src_path, "-map", "0:a:0",
-         "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
+        [ffmpeg, "-nostdin", "-v", "error", "-i", src_path] + mix_args(idxs) +
+        ["-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
         stdout=subprocess.PIPE, stderr=errf)
     peaks = array.array("h")
     mins = array.array("h")
