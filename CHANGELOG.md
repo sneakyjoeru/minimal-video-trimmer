@@ -2,6 +2,21 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.74 — 2026-12-12
+
+### Fixed
+- **The flat tail after the audio data is named**: when the container spans
+  further than the audio packets (an OBS replay cut mid-write), a dashed
+  "audio ends" line marks the spot, so the quiet remainder reads as silence
+  instead of a broken waveform.
+- **The packet-end duration fallback**: when an ffprobe build emits packet
+  rows the two-field parse cannot read, a single-field retry runs, so the
+  timeline stops at the last packet instead of the container's claim.
+- **The macOS self-update swap**: the macOS zip carries the `.app` bundle;
+  the swap now replaces the bundle's `Contents` folder (the old flat copy
+  landed `Contents` under `Contents/MacOS` and left the old version running,
+  so the update button kept offering the same release).
+
 ## v1.0.73 — 2026-12-12
 
 ### Added
