@@ -7,13 +7,16 @@ from the same peak array (no re-extract). Peaks are int16 max-abs per 10 ms.
 from __future__ import annotations
 
 import array
+import json
 import os
 import struct
 import subprocess
 import tempfile
+import threading
+import time
 
 from . import subproc
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .probe import _resolve
 
@@ -49,6 +52,16 @@ def column_indices(t0: float, t1: float, pps: int, n: int) -> tuple[int, int]:
 
 
 @dataclass(frozen=True)
+class TrackWave:
+    """One audio track's peaks: the timeline draws up to six of these at once
+    (owner 2026-12-11: "forms for up to 6 track simultaneously")."""
+    name: str
+    peaks: array.array            # int16 max-abs per 10 ms
+    mins: array.array             # signed low extreme per window
+    maxs: array.array             # signed high extreme per window
+
+
+@dataclass(frozen=True)
 class Waveform:
     peaks: array.array            # int16 max-abs per 10 ms (compat/zoom math)
     peaks_per_sec: int = PEAKS_PER_SEC
@@ -57,6 +70,9 @@ class Waveform:
     # (owner 2026-11-29: "show peaks above and below, not just above")
     mins: array.array | None = None
     maxs: array.array | None = None
+    # per-track envelopes, loudest track first in file order (empty for
+    # single-track sources: the widget then draws one lane, as before)
+    tracks: tuple[TrackWave, ...] = ()
 
     @property
     def duration_sec(self) -> float:
@@ -110,9 +126,31 @@ def _read_sidecar(side: str, st: os.stat_result) -> Waveform | None:
             if len(head) == HEADER_SIZE:
                 magic, ver, srate, pps, count, size, mtime = struct.unpack(
                     HEADER_FMT, head)
-                if (magic == MAGIC and ver in (1, 2) and srate == SAMPLE_RATE
+                if (magic == MAGIC and ver in (1, 2, 3) and srate == SAMPLE_RATE
                         and pps == PEAKS_PER_SEC and size == st.st_size
                         and int(mtime) == int(st.st_mtime)):
+                    if ver == 3:
+                        (tcount,) = struct.unpack("<I", f.read(4))
+                        tracks = []
+                        for _ in range(tcount):
+                            (cnt,) = struct.unpack("<q", f.read(8))
+                            mn = array.array("h")
+                            mn.frombytes(f.read(cnt * 2))
+                            mx = array.array("h")
+                            mx.frombytes(f.read(cnt * 2))
+                            pk = array.array("h", (max(abs(a), abs(b))
+                                                   for a, b in zip(mn, mx)))
+                            tracks.append(TrackWave("", pk, mn, mx))
+                        (nlen,) = struct.unpack("<I", f.read(4))
+                        names = json.loads(f.read(nlen) or b"[]")
+                        for i, nm in enumerate(names):
+                            if i < len(tracks):
+                                t = tracks[i]
+                                tracks[i] = TrackWave(nm, t.peaks, t.mins, t.maxs)
+                        mn, mx = _mix(tracks)
+                        pk = array.array("h", (max(abs(a), abs(b))
+                                               for a, b in zip(mn, mx)))
+                        return Waveform(pk, pps, "", mn, mx, tuple(tracks))
                     if ver == 2:
                         mins = array.array("h")
                         mins.frombytes(f.read(count * 2))
@@ -142,7 +180,7 @@ def load_waveform(src_path: str) -> Waveform:
     cached = _read_sidecar(side, st)
     if cached is not None:
         return Waveform(cached.peaks, cached.peaks_per_sec, src_path,
-                        cached.mins, cached.maxs)
+                        cached.mins, cached.maxs, cached.tracks)
     wf = extract_peaks(src_path)
     _write_sidecar(side, wf, st)
     return wf
@@ -164,47 +202,37 @@ def _audio_count(src_path: str) -> int:
         return 1
 
 
-def mix_args(idxs: list[int]) -> list[str]:
-    """ffmpeg args mapping the given audio tracks into ONE mono 8 kHz stream.
-
-    A 4-track OBS replay drew its waveform from track 0 alone ("Desktop"), so
-    the picture missed Game/Mic/Discord entirely (owner 2026-12-11). One track
-    keeps the old single-map path; the caller caps the list at
-    MAX_MIX_TRACKS.
-    """
-    if not idxs:
-        return ["-map", "0:a:0"]
-    if len(idxs) == 1:
-        return ["-map", f"0:a:{idxs[0]}"]
-    parts = [f"[0:a:{k}]aresample={SAMPLE_RATE},"
-             f"aformat=sample_fmts=s16:channel_layouts=mono[a{k}]"
-             for k in idxs]
-    parts.append("".join(f"[a{k}]" for k in idxs) +
-                 f"amix=inputs={len(idxs)}:duration=longest:normalize=0[mix]")
-    return ["-filter_complex", ";".join(parts), "-map", "[mix]"]
 
 
-def iter_peaks(src_path: str):
-    """Stream peaks WHILE ffmpeg decodes: yields an `array('h')` that grows.
 
-    A big source on a network share can take a minute to demux; streaming lets
-    the UI draw the waveform from the first second instead of showing nothing
-    until the file has been read end to end (owner report 2026-11-28).
-    """
-    ffmpeg = _resolve("ffmpeg")
-    idxs = list(range(min(_audio_count(src_path), MAX_MIX_TRACKS)))
-    # stderr to a FILE, never a pipe nobody drains (deadlock lesson from
-    # finalize.py, 2026-11-27) — but keep the text for the no-audio case
-    errf = tempfile.TemporaryFile()
+def _track_names(src_path: str) -> list[str]:
+    """Stream titles from the container tags ("Desktop", "Game", … in an OBS
+    replay); empty titles fall back to their position."""
+    try:
+        p = subproc.run([_resolve("ffprobe"), "-v", "error", "-select_streams",
+                         "a", "-show_entries", "stream_tags=title",
+                         "-of", "json", "-i", src_path],
+                        capture_output=True, text=True)
+        streams = json.loads(p.stdout).get("streams", [])
+        out = []
+        for n, s in enumerate(streams):
+            t = str((s.get("tags") or {}).get("title") or "").strip()
+            out.append(t or f"Track {n + 1}")
+        return out
+    except (OSError, ValueError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return []
+
+
+def _read_track(ffmpeg: str, src: str, idx: int, mins: array.array,
+                maxs: array.array, lock: threading.Lock,
+                done: threading.Event) -> None:
+    """One ffmpeg child decoding ONE audio track to mono 8 kHz int16."""
     p = subproc.popen(
-        [ffmpeg, "-nostdin", "-v", "error", "-i", src_path] + mix_args(idxs) +
-        ["-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
-        stdout=subprocess.PIPE, stderr=errf)
-    peaks = array.array("h")
-    mins = array.array("h")
-    maxs = array.array("h")
+        [ffmpeg, "-nostdin", "-v", "error", "-i", src,
+         "-map", f"0:a:{idx}", "-ac", "1", "-ar", str(SAMPLE_RATE),
+         "-f", "s16le", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     pending = b""
-    err = b""
     try:
         while True:
             block = p.stdout.read(WINDOW * 2 * EMIT_EVERY)
@@ -217,36 +245,111 @@ def iter_peaks(src_path: str):
             samples = array.array("h")
             samples.frombytes(pending[:whole])
             pending = pending[whole:]
+            loc, hix = [], []
             for i in range(len(samples) // WINDOW):
                 chunk = samples[i * WINDOW:(i + 1) * WINDOW]
                 if not chunk:
                     lo = hi = 0
                 else:
                     lo, hi = min(chunk), max(chunk)
-                mins.append(lo)
-                maxs.append(hi)
-                peaks.append(max(abs(lo), abs(hi)))
-            yield _MinMax(peaks, mins, maxs)
+                loc.append(lo)
+                hix.append(hi)
+            with lock:
+                mins.extend(loc)
+                maxs.extend(hix)
     finally:
         if p.poll() is None:
             p.kill()
         p.stdout.close()
         p.wait()
-        errf.seek(0)
-        err = errf.read()
-        errf.close()
-    if p.returncode not in (0, None) and not peaks:
-        if b"does not contain any audio" in err or b"An audio" in err:
-            return
-        raise RuntimeError(
-            f"ffmpeg waveform extract failed: {err[-300:].decode(errors='replace')}")
+        done.set()
+
+
+def _mix(tracks: list[TrackWave]) -> tuple[array.array, array.array]:
+    """Loudest-track envelope across all tracks (the compat single field)."""
+    n = max((len(t.mins) for t in tracks), default=0)
+    mins = array.array("h")
+    maxs = array.array("h")
+    for i in range(n):
+        hi, lo = -32768, 32767
+        for t in tracks:
+            if i < len(t.maxs):
+                if t.maxs[i] > hi:
+                    hi = t.maxs[i]
+                if t.mins[i] < lo:
+                    lo = t.mins[i]
+        if hi < lo:
+            hi = lo = 0
+        mins.append(lo)
+        maxs.append(hi)
+    return mins, maxs
 
 
 class _MinMax:
-    """Streaming snapshot: max-abs plus the signed extremes of each window."""
+    """Streaming snapshot: max-abs plus the signed extremes of each window,
+    and the per-track envelopes decoded so far."""
 
-    def __init__(self, peaks, mins, maxs):
+    def __init__(self, peaks, mins, maxs, tracks=()):
         self.peaks, self.mins, self.maxs = peaks, mins, maxs
+        self.tracks = list(tracks)
+
+
+def iter_peaks(src_path: str):
+    """Stream peaks WHILE ffmpeg decodes: yields growing snapshots.
+
+    Every audio track gets its own ffmpeg child (up to MAX_MIX_TRACKS, run in
+    parallel) so the timeline can draw one lane per track (owner 2026-12-11);
+    the compat fields carry the loudest-track envelope. A big source on a
+    network share can take a minute to demux; streaming lets the UI draw the
+    waveform from the first second instead of showing nothing until the file
+    has been read end to end (owner report 2026-11-28).
+    """
+    ffmpeg = _resolve("ffmpeg")
+    count = min(_audio_count(src_path), MAX_MIX_TRACKS)
+    if count <= 0:
+        return
+    names = _track_names(src_path)
+    mins_l = [array.array("h") for _ in range(count)]
+    maxs_l = [array.array("h") for _ in range(count)]
+    locks = [threading.Lock() for _ in range(count)]
+    dones = [threading.Event() for _ in range(count)]
+    threads = []
+    for k in range(count):
+        t = threading.Thread(target=_read_track,
+                             args=(ffmpeg, src_path, k, mins_l[k], maxs_l[k],
+                                   locks[k], dones[k]), daemon=True)
+        threads.append(t)
+        t.start()
+
+    def snapshot() -> _MinMax:
+        tracks = []
+        for k in range(count):
+            with locks[k]:
+                mn = array.array("h", mins_l[k])
+                mx = array.array("h", maxs_l[k])
+            pk = array.array("h", (max(abs(a), abs(b))
+                                   for a, b in zip(mn, mx)))
+            tracks.append(TrackWave(
+                names[k] if k < len(names) else f"Track {k + 1}", pk, mn, mx))
+        mn, mx = _mix(tracks)
+        pk = array.array("h", (max(abs(a), abs(b)) for a, b in zip(mn, mx)))
+        return _MinMax(pk, mn, mx, tracks)
+
+    while not all(d.is_set() for d in dones):
+        yield snapshot()
+        time.sleep(0.05)
+    yield snapshot()
+
+
+def extract_peaks(src_path: str) -> Waveform:
+    """Per-track peaks in parallel ffmpeg children -> Waveform with lanes."""
+    last = Waveform(array.array("h"), PEAKS_PER_SEC, src_path)
+    for chunk in iter_peaks(src_path):
+        last = Waveform(array.array("h", chunk.peaks), PEAKS_PER_SEC, src_path,
+                        array.array("h", chunk.mins),
+                        array.array("h", chunk.maxs),
+                        tuple(chunk.tracks))
+    return last
 
 
 def iter_waveform(src_path: str):
@@ -258,17 +361,19 @@ def iter_waveform(src_path: str):
     if cached is not None:
         # the sidecar has no path: attach it for the caller
         yield Waveform(cached.peaks, cached.peaks_per_sec, src_path,
-                       cached.mins, cached.maxs)
+                       cached.mins, cached.maxs, cached.tracks)
         return
     last = None
     for chunk in iter_peaks(src_path):
         last = chunk
         yield Waveform(array.array("h", chunk.peaks), PEAKS_PER_SEC, src_path,
-                       array.array("h", chunk.mins), array.array("h", chunk.maxs))
+                       array.array("h", chunk.mins), array.array("h", chunk.maxs),
+                       tuple(chunk.tracks))
     if last is None:
         last = _MinMax(array.array("h"), array.array("h"), array.array("h"))
     wf = Waveform(array.array("h", last.peaks), PEAKS_PER_SEC, src_path,
-                  array.array("h", last.mins), array.array("h", last.maxs))
+                  array.array("h", last.mins), array.array("h", last.maxs),
+                  tuple(last.tracks))
     try:
         _write_sidecar(side, wf, st)
     except OSError:
@@ -276,26 +381,27 @@ def iter_waveform(src_path: str):
     yield wf
 
 
-def extract_peaks(src_path: str) -> Waveform:
-    """`ffmpeg -map 0:a:0 -ac 1 -ar 8000 -f s16le -` -> int16 peaks per 10 ms."""
-    last = Waveform(array.array("h"), PEAKS_PER_SEC, src_path)
-    for chunk in iter_peaks(src_path):
-        last = Waveform(array.array("h", chunk.peaks), PEAKS_PER_SEC, src_path,
-                        array.array("h", chunk.mins),
-                        array.array("h", chunk.maxs))
-    return last
-
-
 def _write_sidecar(side: str, wf: Waveform, st: os.stat_result) -> None:
-    """v2 keeps signed extremes so the drawing can use both sides of the
-    midline; v1 (magnitudes) is still readable."""
-    ver = 2 if (wf.mins is not None and wf.maxs is not None) else 1
+    """v3 stores every track's signed extremes (the timeline draws one lane
+    per track); v2 keeps the single mix; v1 (magnitudes) is still readable."""
+    tracks = list(wf.tracks)
+    ver = 3 if tracks else (2 if (wf.mins is not None and wf.maxs is not None)
+                            else 1)
     head = struct.pack(HEADER_FMT, MAGIC, ver, SAMPLE_RATE, wf.peaks_per_sec,
                        len(wf.peaks), st.st_size, int(st.st_mtime))
     tmp = side + ".part"
     with open(tmp, "wb") as f:
         f.write(head)
-        if ver == 2:
+        if ver == 3:
+            f.write(struct.pack("<I", len(tracks)))
+            for t in tracks:
+                f.write(struct.pack("<q", len(t.mins)))
+                f.write(t.mins.tobytes())
+                f.write(t.maxs.tobytes())
+            names = json.dumps([t.name for t in tracks]).encode("utf-8")
+            f.write(struct.pack("<I", len(names)))
+            f.write(names)
+        elif ver == 2:
             f.write(wf.mins.tobytes())
             f.write(wf.maxs.tobytes())
         else:
