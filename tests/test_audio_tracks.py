@@ -43,7 +43,7 @@ def four(tmp_path_factory):
     d = str(tmp_path_factory.mktemp("fourtrack"))
     return _make(os.path.join(d, "four.mkv"), 4,
                  titles={0: "Desktop", 1: "Game", 2: "Mic", 3: "Discord"},
-                 volumes={0: 0.5, 1: 0.25, 2: 0.25, 3: 0.25})
+                 volumes={0: 0.8, 1: 0.3, 2: 0.15, 3: 0.08})
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +73,7 @@ def test_waveform_covers_every_track(four):
     p0 = max(wf.tracks[0].maxs)
     p1 = max(wf.tracks[1].maxs)
     assert p0 > 0 and p1 > 0
-    assert p0 > p1 * 1.5          # 0.5 vs 0.25 source volumes stay visible
+    assert p0 > p1 * 1.8          # 0.8 vs 0.3 source volumes stay visible
     assert abs(wf.duration_sec - 4.0) < 0.3
 
 
@@ -162,7 +162,11 @@ def test_waveform_has_one_lane_per_track(four, tmp_path):
                                               "Discord"]
 
 
-def test_widget_draws_one_lane_per_track(qtbot, four):
+def test_widget_overlays_tracks_as_coloured_lines(qtbot, four):
+    """First track fills, the rest overlay as coloured contour lines (owner
+    2026-12-12): green (Game) and amber (Mic) contours must be visible over
+    the blue base fill."""
+    from PySide6.QtGui import QColor
     from app.model import TrimModel
     from app.ui.waveformwidget import WaveformWidget
     info = probe(four)
@@ -176,14 +180,20 @@ def test_widget_draws_one_lane_per_track(qtbot, four):
     w.update()
     qtbot.wait(120)
     img = w.grab().toImage()
-    content = w.height() - w.BADGE_STRIP
-    lane_h = content / 4
-    seen = set()
-    for i in range(4):
-        y = int(w.BADGE_STRIP + lane_h * (i + 0.5))
-        seen.add(img.pixelColor(w.width() // 2, y).name())
-    # four lanes of different colour families must be visible at once
-    assert len(seen) >= 3, seen
+    green = amber = blue = 0
+    for x in range(w.width() // 2 - 60, w.width() // 2 + 60, 2):
+        for y in range(w.BADGE_STRIP, w.height()):
+            c = QColor(img.pixelColor(x, y))
+            if c.blue() > 150 and c.blue() > c.red() + 40:
+                blue += 1
+            if c.green() > 150 and c.green() > c.red() + 30 \
+                    and c.green() > c.blue() + 30:
+                green += 1
+            if c.red() > 200 and c.green() > 150 and c.blue() < 120:
+                amber += 1
+    assert blue > 500, "base fill missing"
+    assert green > 50, "Game contour line missing"
+    assert amber > 50, "Mic contour line missing"
 
 
 def test_dialog_lists_track_names(qtbot, four):
