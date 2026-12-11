@@ -612,6 +612,19 @@ class WaveformWidget(QWidget):
                 p.drawText(QRect(4, self.BADGE_STRIP + 14 + (li - 1) * 10,
                                  140, 10), Qt.AlignLeft | Qt.AlignVCenter,
                            tw.name)
+        # 2b) audio-end marker: when the container spans further than the
+        # audio data, the flat tail used to read as a broken waveform (owner
+        # report 2026-12-12); naming it makes it silence, not a bug
+        aud = float(getattr(self._wf, "duration_sec", 0) or 0)
+        v0, v1 = self._view
+        span = v1 - v0
+        if aud > 0 and span > 0 and aud < span * 0.995:
+            x = int(self.time_to_x(aud))
+            p.setPen(QPen(QColor(255, 210, 63, 200), 1, Qt.DashLine))
+            p.drawLine(x, self.BADGE_STRIP, x, h)
+            p.setPen(QPen(QColor(255, 210, 63), 1))
+            p.drawText(QRect(x + 4, self.BADGE_STRIP + 2, 120, 12),
+                       Qt.AlignLeft | Qt.AlignVCenter, "audio ends")
         # 1c) removals the fast cut cannot remove: SUBTLE diagonal hatch
         # (drawn AFTER the waveform so it shows over the peaks too),
         # clipped to that span only — same red family as the lane, thin and
