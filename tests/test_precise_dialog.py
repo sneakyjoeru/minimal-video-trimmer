@@ -31,7 +31,8 @@ def clean_settings():
     s = qsettings()
     keys = ("precise/height", "precise/fps", "precise/video_kbps",
             "precise/audio_kbps", "precise/keyframe_sec",
-            "precise/audio_tracks", "precise/audio_merge")
+            "precise/audio_tracks", "precise/audio_merge",
+            "precise/target_mb")
     for k in keys:
         s.remove(k)
     yield
@@ -51,6 +52,25 @@ def test_defaults_come_from_the_source(qtbot, info):
     assert dlg.values()["fps"] == pytest.approx(float(info.fps), abs=0.01)
 
 
+def test_target_size_derives_and_follows_bitrates(qtbot, info):
+    """Target MB derives the video bitrate (audio share subtracted, audio
+    trimmed below 51 MB); editing a bitrate moves the target back (owner
+    2026-12-12)."""
+    dlg = PreciseCutDialog(info)
+    qtbot.addWidget(dlg)
+    dur = info.duration_sec
+    n_out = 1 if dlg.chk_merge.isChecked() else max(1, len(dlg.track_boxes))
+    a0 = dlg.spin_a.value()
+    dlg.spin_t.setValue(50.0)
+    exp_a = max(96, int(a0 * 0.75))
+    assert dlg.spin_a.value() == exp_a
+    exp_v = max(50, round((50.0 * 8000.0 - exp_a * n_out) / dur))
+    assert dlg.spin_v.value() == exp_v
+    dlg.spin_v.setValue(exp_v + 1000)
+    exp_t = round((exp_v + 1000 + exp_a * n_out) * dur / 8000.0, 1)
+    assert dlg.spin_t.value() == pytest.approx(exp_t, abs=0.05)
+
+
 def test_edits_survive_restart_and_new_videos(qtbot, info):
     dlg = PreciseCutDialog(info)
     qtbot.addWidget(dlg)
@@ -61,14 +81,14 @@ def test_edits_survive_restart_and_new_videos(qtbot, info):
     store_values(dlg.values())
     assert saved_values() == {"height": 1080, "fps": 30.0,
                               "video_kbps": 6000, "audio_kbps": 192,
-                              "keyframe_sec": 0.0,
+                              "keyframe_sec": 0.0, "target_mb": 0.0,
                               "audio_tracks": [0, 1], "audio_merge": False}
     # a fresh window (app restart, another video) starts from the preset
     again = PreciseCutDialog(info)
     qtbot.addWidget(again)
     assert again.values() == {"height": 1080, "fps": 30.0,
                               "video_kbps": 6000, "audio_kbps": 192,
-                              "keyframe_sec": 0.0,
+                              "keyframe_sec": 0.0, "target_mb": 0.0,
                               "audio_tracks": [0, 1], "audio_merge": False}
 
 
