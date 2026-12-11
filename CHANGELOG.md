@@ -2,6 +2,26 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.73 — 2026-12-12
+
+### Added
+- **Target file size in the Precision cut window**: type a size in MB and the
+  video bitrate is derived from the duration (the audio share subtracted);
+  below 51 MB the audio bitrate drops a little to stay inside the budget.
+  Edit either bitrate and the size follows, so all three stay in sync while
+  the window is open; the choice is remembered across restarts.
+
+### Fixed
+- **The renderer selector defaults to the GPU**: with no remembered choice the
+  first detected GPU encoder is selected instead of sitting on CPU, and the
+  remembered choice is restored even though the CPU entry is in the list. On
+  macOS an HEVC source with the VideoToolbox pick now uses the
+  hevc_videotoolbox argument set — the h264 `-rc vbr` spelling failed the
+  encode and the silent CPU retry made macOS look like it never used the GPU.
+- **The waveform never ends up silently empty**: when the parallel per-track
+  decoders all return no samples, one single-process retry runs with the
+  ffmpeg stderr kept; if that fails too the reason shows in the window title.
+
 ## v1.0.72 — 2026-12-12
 
 ### Changed
