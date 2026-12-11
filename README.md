@@ -30,6 +30,14 @@ selectable). One source tree, a portable app for Windows, macOS and Linux.
     keeps its codec where possible (FLAC/PCM stays lossless FLAC,
     AAC/AC-3/E-AC-3/MP3/Opus/Vorbis keep theirs, exotic ones fall back to AAC
     256k); subtitles and metadata are copied.
+- **Audio tracks are first-class** — the waveform mixes every audio track (up
+  to six), and the timeline length follows the last packet timestamp, so a
+  recording whose data stops before the container header claims (an interrupted
+  OBS replay) no longer draws a long flat tail. The Precision cut dialog lists
+  every track by name (an OBS replay records Desktop / Game / Mic / Discord…):
+  check the ones to keep, and with two or more checked *Merge selected into one
+  track* sums them into a single audio track (a limiter keeps loud combinations
+  from clipping). The keyframe cut keeps every track as in the source.
 - **Honest warnings** — with a keyframe cut, a *removal that contains no
   keyframe at all* cannot be cut out (see below): it is hatched red instead of
   getting a triangle, and hovering it says so.
