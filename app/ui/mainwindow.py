@@ -345,13 +345,25 @@ class MainWindow(QWidget):
             from ..gpu import GpuOption
             self.gpu_selector.addItem(GpuOption("libx264", "CPU (libx264)", None).label,
                                       GpuOption("libx264", "CPU (libx264)", None))
-        idx = self.gpu_selector.findText(label)
-        if idx < 0 and want:                    # restore the last choice
+        # priority (owner 2026-12-12): the remembered choice first, then the
+        # first GPU entry — a fresh install must not sit on CPU while a GPU
+        # encoder is present — and only then the label the combo showed while
+        # the probes ran ("CPU (libx264)" matched and stuck).
+        idx = -1
+        if want:
             for i in range(self.gpu_selector.count()):
                 data = self.gpu_selector.itemData(i)
                 if data is not None and getattr(data, "key", "") == want:
                     idx = i
                     break
+        if idx < 0:
+            for i in range(self.gpu_selector.count()):
+                data = self.gpu_selector.itemData(i)
+                if data is not None and getattr(data, "key", "libx264") != "libx264":
+                    idx = i
+                    break
+        if idx < 0:
+            idx = self.gpu_selector.findText(label)
         self.gpu_selector.setCurrentIndex(max(0, idx))
         self._save_encoder()
 
