@@ -338,7 +338,57 @@ def iter_peaks(src_path: str):
     while not all(d.is_set() for d in dones):
         yield snapshot()
         time.sleep(0.05)
-    yield snapshot()
+    snap = snapshot()
+    if sum(len(t.mins) for t in snap.tracks) == 0:
+        # every parallel child came back empty: one single-process retry with
+        # the stderr kept, so a machine where the children fail silently still
+        # shows a waveform (owner report 2026-12-12: mac run, no peaks at all)
+        snap = _fallback_peaks(ffmpeg, src_path, names)
+    yield snap
+
+
+def _fallback_peaks(ffmpeg: str, src: str, names: list[str]) -> _MinMax:
+    """Single-process retry decoding track 0 to mono 8 kHz int16."""
+    errf = tempfile.TemporaryFile()
+    p = subproc.popen([ffmpeg, "-nostdin", "-v", "error", "-i", src,
+                       "-map", "0:a:0", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                       "-f", "s16le", "-"],
+                      stdout=subprocess.PIPE, stderr=errf)
+    pending = b""
+    mins, maxs = array.array("h"), array.array("h")
+    try:
+        while True:
+            block = p.stdout.read(WINDOW * 2 * EMIT_EVERY)
+            if not block:
+                break
+            pending += block
+            whole = (len(pending) // (WINDOW * 2)) * WINDOW * 2
+            if not whole:
+                continue
+            samples = array.array("h")
+            samples.frombytes(pending[:whole])
+            pending = pending[whole:]
+            for i in range(len(samples) // WINDOW):
+                chunk = samples[i * WINDOW:(i + 1) * WINDOW]
+                lo, hi = (min(chunk), max(chunk)) if chunk else (0, 0)
+                mins.append(lo)
+                maxs.append(hi)
+    finally:
+        rc = p.wait()
+        p.stdout.close()
+        errf.seek(0)
+        err = errf.read().decode(errors="replace").strip()[-400:]
+        errf.close()
+    if not mins:
+        raise RuntimeError(
+            f"waveform: ffmpeg decoded no audio from the source (rc={rc}): "
+            f"{err or 'no stderr'}")
+    tw = TrackWave(names[0] if names else "Track 1",
+                   array.array("h", (max(abs(a), abs(b))
+                                     for a, b in zip(mins, maxs))), mins, maxs)
+    mn, mx = _mix([tw])
+    pk = array.array("h", (max(abs(a), abs(b)) for a, b in zip(mn, mx)))
+    return _MinMax(pk, mn, mx, (tw,))
 
 
 def extract_peaks(src_path: str) -> Waveform:
