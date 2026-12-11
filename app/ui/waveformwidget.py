@@ -52,7 +52,6 @@ WAVE_PALETTE = [
 ]
 CENTER_LINE = QColor(120, 120, 130, 120)
 PEN_CENTER = QPen(CENTER_LINE, 1)
-PEN_LANE_SEP = QPen(QColor(64, 64, 68), 1)
 MARKER_COLOR = QColor(250, 204, 21)          # amber, distinct from lanes
 PEN_MARKER = QPen(MARKER_COLOR, 2, Qt.DashLine)
 PEN_MARKER_TEXT = QPen(MARKER_COLOR, 1)
@@ -507,33 +506,32 @@ class WaveformWidget(QWidget):
             p.fillRect(QRect(int(x0), self.BADGE_STRIP,
                              max(1, int(x1 - x0)), h - self.BADGE_STRIP),
                        LANE_QCOLORS[lane])
-        # 2) waveform: ONE LANE PER AUDIO TRACK (up to six), each a filled
-        # envelope from the SIGNED extremes, so it draws above AND below its
-        # own midline and stays continuous at strong zoom (owner 2026-12-11:
-        # "forms for up to 6 track simultaneously"; before that a 4-track OBS
-        # replay showed a single blue band from track 0 alone)
+        # 2) waveform: the FIRST track fills the envelope (the old single blue
+        # look); every further track overlays as a coloured CONTOUR line, no
+        # fill (owner 2026-12-12: "render one waveform first, and the rest as
+        # colored lines on top of it - without filling"). Each track gets its
+        # own auto-gain, so a quiet track stays readable over a loud one.
         content = max(1, h - self.BADGE_STRIP)   # peaks render below the strip
+        h_mid = self.BADGE_STRIP + content / 2
+        amp = content / 2 * 0.88
+        pps = self._wf.peaks_per_sec
         lanes_src = list(self._wf.tracks)
         if not lanes_src:
             # v1/v2 caches and synthetic waveforms carry no per-track data:
-            # one lane from the compat fields (v1 stores magnitudes only)
+            # one envelope from the compat fields (v1 stores magnitudes only)
             lanes_src = [TrackWave("", self._wf.peaks, self._wf.mins,
                                    self._wf.maxs)]
-        lanes = min(len(lanes_src), 6)
-        lane_h = content / lanes if lanes else content
-        pps = self._wf.peaks_per_sec
+        n_show = min(len(lanes_src), 6)
         font = p.font()
         font.setPixelSize(9)
         p.setFont(font)
-        for li in range(lanes):
-            tw = lanes_src[li]
+
+        def column_raw(tw):
+            """(x, hi, lo) per pixel column + the loudest sample of this track."""
             n = len(tw.peaks)
             if not n:
-                continue
-            top = self.BADGE_STRIP + li * lane_h
-            h_mid = top + lane_h / 2
-            amp = lane_h / 2 * 0.88
-            raw: list[tuple[int, int, int]] = []
+                return [], 0
+            raw = []
             peak_abs = 0
             for x in range(w):
                 t0 = self.x_to_time(x)            # SOURCE seconds
@@ -547,34 +545,73 @@ class WaveformWidget(QWidget):
                     lo = -hi
                 raw.append((x, hi, lo))
                 peak_abs = max(peak_abs, abs(hi), abs(lo))
-            gain = normalise_gain(peak_abs)
-            tops: list[tuple[float, float]] = []
-            bots: list[tuple[float, float]] = []
-            for x, hi, lo in raw:
-                tops.append((x, h_mid - (hi * gain) / 32768.0 * amp))
-                bots.append((x, h_mid - (lo * gain) / 32768.0 * amp))
+            return raw, peak_abs
+
+        # ONE gain for every track (owner 2026-12-12: "per-track waveform must
+        # be different"): per-track auto-gain normalised all of them to the
+        # same height, so the contours stacked on one row and only the last
+        # stayed visible. A shared gain keeps the volume differences.
+        raws = []
+        gmax = 0
+        for li in range(n_show):
+            raw, pa = column_raw(lanes_src[li])
+            raws.append(raw)
+            gmax = max(gmax, pa)
+        gain = normalise_gain(gmax)
+
+        # base: the first track, filled envelope above AND below the midline
+        tw0 = lanes_src[0]
+        raw = raws[0]
+        if raw:
             path = QPainterPath()
-            path.moveTo(tops[0][0], tops[0][1])
-            for x, y in tops[1:]:
-                path.lineTo(x, y)
-            for x, y in reversed(bots):
-                path.lineTo(x, y)
+            for k, (x, hi, lo) in enumerate(raw):
+                y = h_mid - (hi * gain) / 32768.0 * amp
+                path.moveTo(x, y) if k == 0 else path.lineTo(x, y)
+            for k, (x, hi, lo) in reversed(list(enumerate(raw))):
+                path.lineTo(x, h_mid - (lo * gain) / 32768.0 * amp)
             path.closeSubpath()
-            top_c, bot_c = WAVE_PALETTE[li % len(WAVE_PALETTE)]
-            grad = QLinearGradient(0.0, top, 0.0, top + lane_h)
+            top_c, bot_c = WAVE_PALETTE[0]
+            grad = QLinearGradient(0.0, float(self.BADGE_STRIP),
+                                   0.0, float(h))
             grad.setColorAt(0.0, top_c)
             grad.setColorAt(1.0, bot_c)
-            if lanes > 1:
-                p.setPen(PEN_LANE_SEP)
-                p.drawLine(0, int(top), w, int(top))
             p.setPen(PEN_CENTER)
             p.fillPath(path, QBrush(grad))
             p.setPen(PEN_CENTER)
             p.drawLine(0, int(h_mid), w, int(h_mid))
-            if tw.name:
+            if tw0.name:
                 p.setPen(PEN_TEXT)
-                p.drawText(QRect(4, int(top) + 1, 140, max(8, int(lane_h) - 2)),
-                           Qt.AlignLeft | Qt.AlignVCenter, tw.name)
+                p.drawText(QRect(4, self.BADGE_STRIP + 2, 140, 12),
+                           Qt.AlignLeft | Qt.AlignVCenter, tw0.name)
+        # overlays: contour lines of the remaining tracks (top AND bottom),
+        # no fill, each in its own colour
+        for li in range(1, n_show):
+            tw = lanes_src[li]
+            raw = raws[li]
+            if not raw:
+                continue
+            line_c = WAVE_PALETTE[li % len(WAVE_PALETTE)][0]
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(QPen(line_c, 1))
+            for pick in (1, 2):                   # 1 = hi (top), 2 = lo (bottom)
+                path = QPainterPath()
+                for k, (x, hi, lo) in enumerate(raw):
+                    v = hi if pick == 1 else lo
+                    # +0.5 row: a width-1 pen centred on an integer y splits
+                    # across two rows at half intensity (measured: the
+                    # contours vanished); +0.5 lands it on exactly one row
+                    y = int(h_mid - (v * gain) / 32768.0 * amp) + 0.5
+                    if k == 0:
+                        path.moveTo(x, y)
+                    else:
+                        path.lineTo(x, y)
+                p.drawPath(path)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            if tw.name:
+                p.setPen(QPen(line_c, 1))
+                p.drawText(QRect(4, self.BADGE_STRIP + 14 + (li - 1) * 10,
+                                 140, 10), Qt.AlignLeft | Qt.AlignVCenter,
+                           tw.name)
         # 1c) removals the fast cut cannot remove: SUBTLE diagonal hatch
         # (drawn AFTER the waveform so it shows over the peaks too),
         # clipped to that span only — same red family as the lane, thin and
