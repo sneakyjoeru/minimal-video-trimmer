@@ -1,7 +1,7 @@
 """Step 8 test (PLAN §7.8): app.gpu detection logic (unit) + selector combo.
 
-The live GPU list on each OS box is verified by running detect_encoders()
-there (Linux here, Windows on n150w, macOS on mac) — see commit notes.
+The live GPU list on each OS is verified by running detect_encoders()
+there (Linux, Windows and macOS) — see commit notes.
 """
 import subprocess
 
@@ -95,3 +95,17 @@ def test_mainwindow_selector_wired(monkeypatch, qapp):
     assert win.selected_encoder() == ("qsv", None)
     win.gpu_selector.setCurrentIndex(1)
     assert win.selected_encoder() == ("nvenc", 1)
+
+
+def test_gpu_entry_selected_by_default_when_nothing_remembered(qapp):
+    """A fresh install must not sit on CPU while a GPU encoder exists
+    (owner 2026-12-12: macOS kept encoding on the CPU)."""
+    from app.ui.mainwindow import MainWindow, _settings
+    from app.gpu import GpuOption
+
+    _settings().remove("encoder/key")
+    win = MainWindow()
+    win._fill_gpu_options([GpuOption("libx264", "CPU (libx264)", None),
+                           GpuOption("vt", "h264_videotoolbox", None)])
+    assert win.selected_encoder()[0] == "vt"
+    _settings().remove("encoder/key")
