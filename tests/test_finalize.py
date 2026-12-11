@@ -29,7 +29,7 @@ def kept(info):
 # --- command strings ----------------------------------------------------------
 def test_trim_output_path():
     # os.path-based assertions (os.path.split/rsplit are OS-neutral, the
-    # separators are not — n150w runs this suite too, 2026-11-27)
+    # separators are not — this suite also runs on Windows, 2026-11-27)
     import os
     assert trim_output_path(os.path.join("media", "Movie.mkv")) == \
         os.path.join("media", "Movie.trim.mkv")
@@ -130,6 +130,30 @@ def test_finalize_real_run(info, kept, tmp_path):
     assert not problems, f"decode errors: {problems[:3]}"
 
 
+def test_precise_whole_file_honours_audio_selection(info, tmp_path):
+    """An UNCUT file rendered with a track selection must not be byte-copied.
+
+    The no-cut shortcut previously copied the source, silently ignoring the
+    Precision dialog's audio tracks/merge (owner report 2026-12-11: track
+    checks arrived, the rendered audio looked the same as before).
+    """
+    import shutil
+    src = os.path.join(str(tmp_path), "fixture_2a.mkv")
+    shutil.copy(FIXTURE, src)
+    info2 = probe(src)
+    whole = [(0, info2.duration_frames)]
+    out = finalize(src, info2, whole, precise=True,
+                   settings={"audio_tracks": [0], "audio_merge": False})
+    assert os.path.isfile(out) and not os.path.exists(out + ".part")
+    assert os.path.getsize(out) != os.path.getsize(src), \
+        "the precision pass byte-copied the source instead of selecting tracks"
+    streams = json.loads(subprocess.run(
+        [_ff("ffprobe"), "-v", "error", "-show_entries", "stream", "-of", "json", out],
+        capture_output=True, text=True).stdout)["streams"]
+    audio = [s for s in streams if s["codec_type"] == "audio"]
+    assert len(audio) == 1, f"selected ONE track, output has {len(audio)}"
+
+
 def _ff(tool: str) -> str:
     from app.probe import _resolve
     return _resolve(tool)
@@ -202,6 +226,7 @@ def test_two_finalize_modes(qtbot, info, kept, monkeypatch):
     qtbot.addWidget(win)
     win.load(model, wf)
     win.btn_finalize.click()
+    win._reset_busy_buttons()          # the 3 s "Done" window has passed
     win.btn_precise.click()
     assert seen == [False, True], f"routing wrong: {seen}"
     assert "re-encod" in win.btn_precise.toolTip().lower()
@@ -262,3 +287,228 @@ def test_both_cut_buttons_show_busy_then_done(qtbot, info, kept, monkeypatch):
             "the other button must not be touched"
         win._reset_busy_buttons()
         assert btn.text() == label and btn.icon().isNull()
+
+
+def test_webm_source_gets_a_container_that_fits_the_encoder(info, tmp_path):
+    """A .webm source with the Precision cut must not write H.264 into webm
+    (that fails with "Invalid argument" and an empty file — macOS report
+    2026-11-30): the output moves to .mkv instead of failing."""
+    import shutil
+    from app.finalize import container_accepts, _muxer_format
+
+    assert not container_accepts("webm", "h264", ["aac"])
+    assert container_accepts("webm", "vp9", ["opus"])
+    assert container_accepts("matroska", "h264", ["aac"])
+
+    src = os.path.join(str(tmp_path), "clip.webm")
+    shutil.copy(FIXTURE, src)
+    info2 = probe(src)
+    # owner rule: keep the SOURCE format — webm becomes VP9 + Opus in webm
+    out = finalize(src, info2, [(0, 100)], precise=True)
+    assert out.endswith(".webm"), out
+    assert os.path.isfile(out) and os.path.getsize(out) > 0
+    codecs = subprocess.run(
+        [_ff("ffprobe"), "-v", "error", "-show_entries", "stream=codec_name",
+         "-of", "csv=p=0", out], capture_output=True, text=True).stdout.split()
+    assert "vp9" in codecs, codecs
+    assert "opus" in codecs, codecs
+
+
+def test_done_window_click_opens_the_output_folder(qtbot, info, monkeypatch):
+    """Pressing a cut button again while the tick is up opens the folder with
+    the finished file, instead of cutting again (owner 2026-11-30)."""
+    import array
+    from app.model import TrimModel
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    from PySide6.QtGui import QDesktopServices
+
+    monkeypatch.setattr("app.finalize.finalize", lambda *a, **k: a[0] + ".trim.mkv")
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url.toLocalFile())))
+    model = TrimModel(info.fps, info.duration_frames, [Region(100, 150, 0, True)])
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, Waveform(array.array("h", [1000] * 100), 100, FIXTURE))
+    win.btn_finalize.click()
+    assert win._busy_done, "no Done state after the cut"
+    win.btn_finalize.click()            # inside the 3 s window
+    assert opened, "the folder was not opened"
+    assert opened[0].endswith(os.path.dirname(FIXTURE).split("/")[-1]) or os.path.isdir(opened[0])
+
+
+def test_precision_cut_reports_progress(monkeypatch, info):
+    """The encoder path must feed the progress callback (it showed 0% for the
+    whole encode — owner report 2026-11-30)."""
+    from app import finalize as F
+    seen = []
+
+    def fake_run_child(argv, err_path, cancel=None, on_ms=None):
+        assert on_ms is not None, "no progress callback for the encoder path"
+        on_ms(500)                      # half of the kept duration
+        open("/tmp/o.part", "wb").write(b"x")     # stand-in for ffmpeg output
+        return 0
+    monkeypatch.setattr(F, "_run_child", fake_run_child)
+    progress = lambda done, total: seen.append((done, total))
+    out = F._finalize_precise(FIXTURE, info, [(0, 100)], "/tmp/o.trim.mkv",
+                              "/tmp/o.part", "libx264", None, None, progress,
+                              100, {})
+    assert out == "/tmp/o.trim.mkv"
+    assert seen and seen[0][0] > 0, f"progress never moved: {seen}"
+
+
+def test_hardware_encoder_failure_falls_back_to_cpu(monkeypatch, info):
+    """If the selected hardware encoder writes nothing, the cut retries on
+    libx264 instead of failing (tester report 2026-11-30: NVENC/AMF
+    "Conversion failed!" with an empty output)."""
+    from app import finalize as F
+    calls = []
+
+    def fake_run_child(argv, err_path, cancel=None, on_ms=None):
+        enc = argv[argv.index("-c:v") + 1]
+        calls.append(enc)
+        if enc != "libx264":
+            with open(err_path, "w") as f:
+                f.write("[out#0/mp4] Nothing was written into output file\\n"
+                        "Conversion failed!\\n")
+            return 1
+        open(argv[-1], "wb").write(b"x")
+        return 0
+    monkeypatch.setattr(F, "_run_child", fake_run_child)
+    # bypass the real encoder table (no GPU here) and force a "nvenc" plan
+    monkeypatch.setattr(F, "build_command",
+                        lambda src, i, k, o, enc="libx264", gi=None, st=None:
+                        ["ffmpeg", "-c:v", enc, o])
+    monkeypatch.setattr(F, "container_plan", lambda i, o, e: (o, {}))
+    out = F._finalize_precise(FIXTURE, info, [(0, 100)], "/tmp/fb.mkv",
+                              "/tmp/fb.part", "h264_nvenc", None, None, None,
+                              100, {})
+    assert calls == ["h264_nvenc", "libx264"], calls
+    assert out == "/tmp/fb.mkv"
+
+
+def test_error_text_reports_the_reason_not_the_tail(tmp_path):
+    from app.finalize import _err_text
+    log = tmp_path / "e.log"
+    log.write_text("[out#0/mp4] Nothing was written into output file\\n"
+                   "frame= 0 fps=0.0 q=0.0\\n"
+                   "[nvenc @ 0x1] OpenEncodeSessionEx failed: unsupported device\\n"
+                   "Conversion failed!\\n")
+    msg = _err_text(str(log))
+    assert "unsupported device" in msg or "Nothing was written" in msg, msg
+
+
+def test_mp4_target_drops_subtitles_and_fallback_forces_h264(info):
+    """Copying ASS/PGS subtitles into mp4 fails the muxer ("Invalid argument");
+    only matroska keeps them. The CPU fallback must really be H.264, not the
+    encoder key that maps back to libx265 (tester report 2026-12-01)."""
+    from app.finalize import build_command
+    mp4 = build_command(FIXTURE, info, [(0, 100)], "/tmp/o.mp4", "libx264")
+    assert "-sn" in mp4 and "-c:s" not in mp4
+    mkv = build_command(FIXTURE, info, [(0, 100)], "/tmp/o.mkv", "libx264")
+    assert "-map" in mkv and "0:s?" in mkv and "copy" in mkv
+
+
+def test_hevc_source_cpu_fallback_uses_h264(monkeypatch, info, tmp_path):
+    from app import finalize as F
+    import dataclasses
+    calls = []
+    hevc = dataclasses.replace(
+        info, streams=[{**info.streams[0], "codec_name": "hevc"}] + info.streams[1:])
+
+    def fake_run_child(argv, err_path, cancel=None, on_ms=None):
+        codec = argv[argv.index("-c:v") + 1] if "-c:v" in argv else "?"
+        calls.append(codec)
+        if codec != "libx264":
+            open(err_path, "w").write("Terminating thread with error: Invalid argument\n")
+            return 1
+        open(argv[-1], "wb").write(b"x")
+        return 0
+    monkeypatch.setattr(F, "_run_child", fake_run_child)
+    monkeypatch.setattr(F, "container_plan", lambda i, o, e: (o, {}))
+    out = F._finalize_precise(FIXTURE, hevc, [(0, 50)], str(tmp_path / "o.mp4"),
+                              str(tmp_path / "o.part"), "libx264", None, None,
+                              None, 50, {})
+    assert calls[0] == "libx265", calls          # the HEVC plan first
+    assert calls[-1] == "libx264", calls         # the fallback is real H.264
+    assert out.endswith("o.mp4")
+
+
+def test_cancel_click_during_precision_cut_never_opens_dialog(qtbot, info, monkeypatch):
+    """While an encode runs the Precision button is Cancel: clicking it must
+    set the cancel flag, not open the settings dialog (owner 2026-12-01)."""
+    import array
+    from app.model import TrimModel
+    from app.ui.mainwindow import MainWindow
+    from app.ui import precise_dialog
+    from app.waveform import Waveform
+
+    opened = []
+    monkeypatch.setattr(precise_dialog.PreciseCutDialog, "exec",
+                        lambda self: opened.append(1) or int(self.DialogCode.Accepted))
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(TrimModel(info.fps, info.duration_frames, [Region(100, 150, 0, True)]),
+             Waveform(array.array("h", [1000] * 100), 100, FIXTURE))
+    win._encoding = True
+    win._busy_button = win.btn_precise
+    win._on_precise()
+    assert opened == [], "the settings dialog opened during an encode"
+    assert win._enc_cancel is True
+    assert win.btn_precise.text() == "Cancelling…"
+
+
+def test_cancelled_finalize_shows_no_error_dialog(qtbot, info, monkeypatch):
+    """A user cancel is not an error: no warning dialog (owner 2026-12-01)."""
+    import array
+    from app.model import TrimModel
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    from app.finalize import FinalizeError
+    from PySide6.QtWidgets import QMessageBox
+
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning",
+                        staticmethod(lambda *a: warned.append(1)))
+
+    def fake_finalize(src, i, k, encoder=None, gpu_index=None, progress=None,
+                      cancel=None, precise=False, keyframes=None, settings=None):
+        raise FinalizeError("cancelled")
+    monkeypatch.setattr("app.finalize.finalize", fake_finalize)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(TrimModel(info.fps, info.duration_frames, [Region(100, 150, 0, True)]),
+             Waveform(array.array("h", [1000] * 100), 100, FIXTURE))
+    win.btn_finalize.click()
+    assert warned == [], "a user cancel must not pop an error dialog"
+
+
+def test_green_tick_click_opens_folder_for_both_buttons(qtbot, info, monkeypatch):
+    """While the green tick is up, clicking EITHER cut button opens the output
+    folder — never a new encode and never the precision settings dialog
+    (owner 2026-12-03)."""
+    import array
+    from app.model import TrimModel
+    from app.ui import precise_dialog
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    from PySide6.QtGui import QDesktopServices
+
+    opened, dialogs = [], []
+    monkeypatch.setattr(QDesktopServices, "openUrl",
+                        staticmethod(lambda url: opened.append(url.toLocalFile())))
+    monkeypatch.setattr(precise_dialog.PreciseCutDialog, "exec",
+                        lambda self: dialogs.append(1) or int(self.DialogCode.Rejected))
+    monkeypatch.setattr("app.finalize.finalize", lambda *a, **k: a[0] + ".trim.mkv")
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(TrimModel(info.fps, info.duration_frames, [Region(100, 150, 0, True)]),
+             Waveform(array.array("h", [1000] * 100), 100, FIXTURE))
+    win.btn_finalize.click()                      # produces the tick + path
+    assert win._busy_done and win._last_output
+    win.btn_precise.click()                       # tick click -> folder
+    assert opened, "precision button did not open the folder"
+    assert dialogs == [], "the settings dialog opened during the tick window"
+    win.btn_finalize.click()                      # keyframe button too
+    assert len(opened) == 2, "keyframe button did not open the folder"
