@@ -101,8 +101,15 @@ def audio_samples(frame: int, sample_rate: int, fps: Fraction) -> int:
 
 def build_filter_graph(info: MediaInfo, kept: list[tuple[int, int]],
                        height: int | None = None,
-                       fps: float | None = None) -> str:
-    """filter_complex string: video chain + one atrim chain per audio track."""
+                       fps: float | None = None,
+                       tracks: list[int] | None = None,
+                       merge: bool = False) -> str:
+    """filter_complex string: video chain + one atrim chain per audio track.
+
+    `tracks` restricts the audio chains to the selected source tracks; with
+    `merge` and 2+ selected tracks their concat chains are summed into ONE
+    mixed output (`[mixout]`, owner 2026-12-11: "let merge selected tracks").
+    """
     parts: list[str] = []
     # video
     vlabels = []
@@ -120,8 +127,10 @@ def build_filter_graph(info: MediaInfo, kept: list[tuple[int, int]],
                  f"concat=n={len(kept)}:v=1:a=0[vout]")
     # audio: one chain per track, sample-exact cuts
     fps = info.fps
-    for a, track in enumerate(info.audio_tracks):
-        sr = track["sample_rate"] or 44100
+    idxs = [a for a in (tracks if tracks is not None
+                        else range(len(info.audio_tracks)))]
+    for a in idxs:
+        sr = info.audio_tracks[a]["sample_rate"] or 44100
         alabels = []
         for i, (s, e) in enumerate(kept):
             smp = audio_samples(s, sr, fps)
@@ -132,7 +141,51 @@ def build_filter_graph(info: MediaInfo, kept: list[tuple[int, int]],
             alabels.append(lbl)
         parts.append("".join(f"[{l}]" for l in alabels) +
                      f"concat=n={len(kept)}:v=0:a=1[aout{a}]")
+    if merge and len(idxs) > 1:
+        # normalize=0 sums the levels (no averaging dip); the limiter keeps a
+        # couple of loud tracks from clipping the mix
+        parts.append("".join(f"[aout{a}]" for a in idxs) +
+                     f"amix=inputs={len(idxs)}:duration=longest:normalize=0,"
+                     f"alimiter=limit=0.98[mixout]")
     return ";".join(parts)
+
+
+def cut_coverage(cuts: list[tuple[int, int]], start: int, end: int) -> float:
+    """Fraction of [start, end) covered by the cut ranges (interval math)."""
+    if end <= start:
+        return 0.0
+    total = 0
+    for s, e in cuts:
+        lo, hi = max(s, start), min(e, end)
+        if hi > lo:
+            total += hi - lo
+    return total / float(end - start)
+
+
+def unremovable_regions(regions, kept: list[tuple[int, int]],
+                        keyframes: list[float], fps: Fraction,
+                        duration_frames: int) -> list[tuple[int, int]]:
+    """Deleted spans the KEYFRAME cut cannot remove.
+
+    A fast cut can only split on keyframes: when a removal holds a single
+    keyframe the segment bounds cover the whole removal, so the instant cut
+    keeps it. Those spans are hatched in the UI and get no triangle (owner
+    2026-12-03).
+    """
+    if not keyframes:
+        return []
+    cuts = keyframe_ranges(kept, keyframes, fps, duration_frames)
+    out = []
+    for r in regions:
+        if not getattr(r, "deleted", False):
+            continue
+        a = max(0, int(r.start))
+        b = min(int(r.end), int(duration_frames))
+        if b - a < 2:
+            continue
+        if cut_coverage(cuts, a, b) >= 0.99:
+            out.append((a, b))
+    return out
 
 
 def keyframe_ranges(kept: list[tuple[int, int]], keyframes: list[float],
@@ -145,14 +198,26 @@ def keyframe_ranges(kept: list[tuple[int, int]], keyframes: list[float],
         return list(kept)
     f = float(fps)
     out = []
-    for s, e in kept:
-        t_s = s / f
-        prev = [k for k in keyframes if k <= t_s + 1e-6]
-        start = int(round(prev[-1] * f)) if prev else s
-        nxt = [k for k in keyframes if k >= e / f - 1e-6]
-        end = int(round(nxt[0] * f)) if nxt else e
-        end = min(max(end, e), duration_frames)
-        out.append((max(0, start), end))
+    for i, (s, e) in enumerate(kept):
+        t_s, t_e = s / f, e / f
+        # the removed regions around this kept range — a cut may never reach
+        # past them (that is how the preview used to run through a removal,
+        # owner 2026-12-03)
+        lo = kept[i - 1][1] if i > 0 else 0
+        hi = kept[i + 1][0] if i + 1 < len(kept) else duration_frames
+        # start: the LAST keyframe strictly inside the removal before it
+        inside_s = [k for k in keyframes if lo / f - 1e-6 <= k < t_s - 1e-6]
+        start = int(round(inside_s[-1] * f)) if inside_s else lo
+        # end: the FIRST keyframe STRICTLY inside the removal after it. The
+        # removal's far edge is the kept start and must never be used — a
+        # keyframe sitting exactly there would keep the whole removal
+        # (owner report 2026-12-03: region played back with one triangle).
+        inside_e = [k for k in keyframes
+                    if t_e + 1e-6 < k < hi / f - 1e-6]
+        end = int(round(inside_e[0] * f)) if inside_e else e
+        if not inside_s and not inside_e:
+            start = s
+        out.append((max(0, start), min(max(end, e), duration_frames)))
     return out
 
 
@@ -207,6 +272,74 @@ def build_copy_command(list_file: str, out: str) -> list[str]:
             "-map", "0", "-c", "copy",
             "-progress", "pipe:1", "-nostats",
             "-f", _muxer_format(out), out]
+
+
+# what each container can actually carry (a webm holds VP8/VP9/AV1 + Opus/
+# Vorbis only: writing H.264/AAC into it fails with "Invalid argument" and an
+# empty file — owner report 2026-11-30 on macOS)
+_CONTAINER_VIDEO = {
+    "webm": {"vp8", "vp9", "av1"},
+    "mp4": {"h264", "hevc", "av1", "mpeg4"},
+    "mov": {"h264", "hevc", "av1", "mpeg4", "prores"},
+    "matroska": None,            # anything
+}
+_CONTAINER_AUDIO = {
+    "webm": {"opus", "vorbis"},
+    "mp4": {"aac", "ac3", "eac3", "mp3", "alac", "opus", "flac"},
+    "mov": {"aac", "ac3", "eac3", "mp3", "alac", "pcm_s16le", "pcm_s24le"},
+    "matroska": None,
+}
+
+
+def codec_family(encoder_name: str) -> str:
+    """Encoder id -> stream codec family (libx264/h264_nvenc -> h264), so the
+    container compatibility check compares families, not encoder names."""
+    n = (encoder_name or "").lower()
+    if "265" in n or "hevc" in n:
+        return "hevc"
+    if "264" in n:
+        return "h264"
+    if "av1" in n:
+        return "av1"
+    if "vp9" in n:
+        return "vp9"
+    if "vp8" in n:
+        return "vp8"
+    if "prores" in n:
+        return "prores"
+    if "mpeg4" in n:
+        return "mpeg4"
+    return n
+
+
+def container_accepts(muxer: str, vcodec: str, acodecs: list[str]) -> bool:
+    v = _CONTAINER_VIDEO.get(muxer)
+    a = _CONTAINER_AUDIO.get(muxer)
+    if v is not None and vcodec not in v:
+        return False
+    if a is not None and any(c not in a for c in acodecs):
+        return False
+    return True
+
+
+def container_plan(info: MediaInfo, out: str, encoder: str) -> tuple[str, dict]:
+    """(output path, forced codecs) that keep the SOURCE's format when possible.
+
+    Owner rule 2026-11-30: "ideally same format as originally must be used, use
+    mkv as fallback". A .webm re-encode therefore becomes VP9 + Opus inside
+    webm; only when that encoder is missing does the result move to matroska.
+    """
+    muxer = _muxer_format(out)
+    plan = precision_plan(info, encoder)
+    acodecs = [audio_plan(t)[0] for t in info.audio_tracks] or ["aac"]
+    if container_accepts(muxer, codec_family(plan["codec"]),
+                         [codec_family(c) for c in acodecs]):
+        return out, {}
+    names = _available_encoders()
+    if muxer == "webm" and "libvpx-vp9" in names and "libopus" in names:
+        return out, {"codec": "libvpx-vp9", "audio_codec": "libopus"}
+    # fallback: matroska takes every codec
+    return os.path.splitext(out)[0] + ".mkv", {}
 
 
 def _muxer_format(out_path: str) -> str:
@@ -304,26 +437,54 @@ def build_command(src: str, info: MediaInfo, kept: list[tuple[int, int]],
     settings = settings or {}
     if settings.get("video_kbps"):
         plan["target_kbps"] = int(settings["video_kbps"])
+    if settings.get("codec"):              # container-driven override (webm)
+        plan["codec"] = settings["codec"]
     enc = plan["codec"]
     _enc, _extra = encoder_args(encoder, gpu_index)
+    # audio track selection (owner 2026-12-11): the precision dialog lists the
+    # source tracks by name; unchecked tracks are dropped, and 2+ checked with
+    # Merge on become ONE mixed output track
+    sel = settings.get("audio_tracks")
+    idxs = [a for a in (sel if sel is not None
+                        else range(len(info.audio_tracks)))
+            if 0 <= a < len(info.audio_tracks)]
+    merge = bool(settings.get("audio_merge")) and len(idxs) > 1
     argv = [_resolve("ffmpeg"), "-hide_banner", "-nostdin", "-y", "-i", src,
             "-filter_complex", build_filter_graph(
-                info, kept, settings.get("height"), settings.get("fps")),
+                info, kept, settings.get("height"), settings.get("fps"),
+                tracks=idxs, merge=merge),
             "-map", "[vout]"]
-    for a in range(len(info.audio_tracks)):
-        argv += ["-map", f"[aout{a}]"]
+    outs = [f"aout{a}" for a in idxs]
+    srcs = list(idxs)
+    if merge:
+        outs = ["mixout"]
+        srcs = [idxs[0]]
+    for lbl in outs:
+        argv += ["-map", f"[{lbl}]"]
     argv += ["-c:v", enc, *bitrate_args(enc, plan["target_kbps"]),
              "-pix_fmt", plan["pix_fmt"]]
-    # per-track audio: same codec & bitrate as the source where possible
-    for a, track in enumerate(info.audio_tracks):
-        codec, args = audio_plan(track)
+    gop_sec = float(settings.get("keyframe_sec") or 0.0)
+    if gop_sec > 0:                          # keyframe interval (seconds)
+        argv += ["-g", str(max(1, int(round(gop_sec * float(info.fps)))))]
+    # per output audio stream: same codec & bitrate as its source track
+    for o, a in enumerate(srcs):
+        codec, args = audio_plan(info.audio_tracks[a])
+        if settings.get("audio_codec"):     # container-driven override (webm)
+            codec = settings["audio_codec"]
+            args = []
         if settings.get("audio_kbps") and codec not in ("flac",):
             args = ["-b:a", f"{int(settings['audio_kbps'])}k"]
-        argv += [f"-c:a:{a}", codec]
+        argv += [f"-c:a:{o}", codec]
         for flag, val in zip(args[::2], args[1::2]):
-            argv += [f"{flag}:{a}", val]
-    argv += ["-map", "0:s?", "-c:s", "copy",     # subtitles ride along
-             "-map_metadata", "0",
+            argv += [f"{flag}:{o}", val]
+    # subtitles ride along only in containers that can carry them: copying an
+    # ASS/PGS stream into mp4 is an "Invalid argument" mux failure (tester
+    # report 2026-12-01)
+    if _muxer_format(out) == "matroska":
+        argv += ["-map", "0:s?", "-c:s", "copy"]
+    else:
+        argv += ["-sn"]
+    argv += ["-map_metadata", "0",
              "-progress", "pipe:1", "-nostats",
              "-f", _muxer_format(out), out]   # -f binds the OUTPUT file (.part)
     return argv
@@ -337,7 +498,7 @@ def _run_child(argv: list[str], err_path: str,
                cancel: callable | None = None,
                on_ms: callable | None = None) -> int:
     """Run one ffmpeg child; stderr -> file (an undrained PIPE deadlocks ffmpeg,
-    learned on n150w 2026-11-27), stdout carries -progress (parsed on a
+    learned the hard way, 2026-11-27), stdout carries -progress (parsed on a
     reader thread), and the caller's Qt event loop keeps running."""
     errf = open(err_path, "w+b")
     p = subproc.popen(argv, stdout=subprocess.PIPE, stderr=errf)
@@ -382,11 +543,20 @@ def _run_child(argv: list[str], err_path: str,
 
 
 def _err_text(err_path: str) -> str:
+    """The REASON, not just ffmpeg's tail ("Conversion failed!" alone says
+    nothing — tester report 2026-11-30: a hardware encoder wrote no packets)."""
     try:
         with open(err_path, "rb") as f:
-            return f.read()[-400:].decode(errors="replace")
+            text = f.read().decode(errors="replace")
     except OSError:
         return ""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    important = [ln for ln in lines
+                 if any(k in ln.lower() for k in
+                        ("error", "invalid", "no such", "unable", "not supported",
+                         "failed", "could not", "no packets", "nothing was written"))]
+    picked = important[-3:] if important else lines[-3:]
+    return " | ".join(picked)[:500]
 
 
 def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
@@ -408,6 +578,10 @@ def finalize(src: str, info: MediaInfo, kept: list[tuple[int, int]],
     if not kept:
         raise FinalizeError("nothing to keep — all regions deleted")
     out = trim_output_path(src, kept, info.fps)
+    forced: dict = {}
+    if precise:                            # keep the source's format if it fits
+        out, forced = container_plan(info, out, encoder)
+        settings = {**(settings or {}), **forced}
     tmp = out + ".part"
     total_frames = sum(e - s for s, e in kept) or 1
     total_ms = int(total_frames * 1000 / float(info.fps)) or 1
@@ -466,11 +640,28 @@ def _finalize_precise(src: str, info: MediaInfo, kept: list[tuple[int, int]],
     audio track (AAC 256k) through a filtered concat."""
     argv = build_command(src, info, kept, tmp, encoder, gpu_index, settings)
     err_log = tmp + ".stderr"
-    rc = _run_child(argv, err_log, cancel)
+    # the encoder path must report progress too (it stayed at 0% — owner
+    # report 2026-11-30): _run_child parses `-progress pipe:1` out_time_ms
+    duration_ms = max(1, int(total_frames * 1000 / float(info.fps or 25)))
+
+    def _on_ms(ms: int):
+        if progress:
+            done = min(total_frames, int(ms * float(info.fps or 25) / 1000))
+            progress(done, total_frames)
+
+    rc = _run_child(argv, err_log, cancel, _on_ms)
     if rc != 0:
         why = _err_text(err_log)
         os.path.exists(tmp) and os.unlink(tmp)
         os.path.exists(err_log) and os.unlink(err_log)
+        # a hardware encoder can refuse this source (0 packets written, e.g.
+        # NVENC on an unusual profile): retry once on the CPU encoder so the
+        # user still gets the file instead of an error dialog
+        if settings.get("codec") != "libx264":
+            forced = {**(settings or {}), "codec": "libx264",
+                      "audio_codec": "aac"}
+            return _finalize_precise(src, info, kept, out, tmp, "libx264", None,
+                                     cancel, progress, total_frames, forced)
         raise FinalizeError(f"ffmpeg finalize failed: {why}")
     os.path.exists(err_log) and os.unlink(err_log)
     if progress:
