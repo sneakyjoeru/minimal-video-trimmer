@@ -10,6 +10,7 @@ import glob
 import json
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from fractions import Fraction
@@ -20,7 +21,7 @@ from . import subproc
 # these bundled binaries only exist so tests can run where PATH lacks ffmpeg.
 _DEV_TOOLS_DIRS = [
     os.environ.get("VT_TOOLS_BIN", ""),  # tests/CI can point at a tools dir
-    "/volume1/docker/dsh/home/tools/bin",
+    os.environ.get("MVT_TOOL_DIR", ""),  # optional extra tools dir
 ]
 _DEV_TOOL_ALTS = ("-btbn", "-static", "", ".exe")
 
@@ -36,12 +37,12 @@ def _well_known_dirs() -> list[str]:
     """Install dirs that are NOT on the PATH the app actually inherits.
 
     Two field cases, same class of bug:
-    * Windows (SneakyPC, 2026-11-27: "ffmpeg is in PATH" but the double-clicked
+    * Windows (2026-11-27: "ffmpeg is in PATH" but a double-clicked
       app reported it missing) — a PATH edited after Explorer started is
       invisible to the processes it spawns, while a Start-menu shell sees it.
     * macOS — a Finder-launched .app gets a minimal PATH that lacks
       /opt/homebrew/bin, so a Homebrew ffmpeg is invisible even though Terminal
-      finds it. The mac build box has no ffmpeg in PATH at all.
+      finds it. A macOS build host may have no ffmpeg in PATH at all.
     """
     if os.name == "nt":
         env = os.environ.get
@@ -78,7 +79,7 @@ def _registry_path_dirs() -> list[str]:
 
     A PATH edited after Explorer started is invisible to processes Explorer
     spawns, but the registry already holds the new value — this is the exact
-    field bug (SneakyPC, 2026-11-27: ffmpeg in PATH, double-click said missing).
+    field bug (2026-11-27: ffmpeg in PATH, double-click said missing).
     """
     if os.name != "nt":
         return []
@@ -169,26 +170,71 @@ def probe(path: str) -> MediaInfo:
     v = next((s for s in streams if s.get("codec_type") == "video"), None)
     if v is None:
         raise ValueError(f"{path}: no video stream")
-    fps = _rate(v.get("r_frame_rate")) or _rate(v.get("avg_frame_rate"))
+    fps = _sane_fps(v, duration_hint=float(fmt.get("duration", 0.0) or 0.0))
     if not fps or fps <= 0:
         raise ValueError(f"{path}: unusable frame rate")
 
     duration_sec = float(fmt.get("duration", 0.0))
+    # The container can advertise a duration the data never reaches: an OBS
+    # replay whose clusters stop early still carries the planned Duration
+    # element (owner file 2026-12-11: 359.7 s claimed, every stream ended at
+    # 149.2 s — 58 % of the timeline drew as flat silence). Packet timestamps
+    # are the truth; the header only wins when it agrees with them.
+    end_pts = _last_packet_end(path)
+    if end_pts > 0 and (duration_sec <= 0 or duration_sec > end_pts + 0.5):
+        duration_sec = end_pts
     duration_frames = round(duration_sec * fps)
     nb_frames = int(v.get("nb_frames") or 0) or duration_frames
 
-    audio = [
-        {"index": s.get("index"),
-         "codec": s.get("codec_name"),
-         "sample_rate": int(s.get("sample_rate") or 0),
-         "channels": int(s.get("channels") or 0)}
-        for s in streams if s.get("codec_type") == "audio"
-    ]
+    audio = []
+    for n, s in enumerate(s for s in streams
+                          if s.get("codec_type") == "audio"):
+        title = str((s.get("tags") or {}).get("title") or "").strip()
+        audio.append({"index": s.get("index"),
+                      "codec": s.get("codec_name"),
+                      "sample_rate": int(s.get("sample_rate") or 0),
+                      "channels": int(s.get("channels") or 0),
+                      "name": title or f"Track {n + 1}"})
     return MediaInfo(path=path, fps=Fraction(fps), duration_frames=duration_frames,
                      duration_sec=duration_sec, nb_frames=nb_frames,
                      audio_tracks=audio, streams=streams,
                      width=int(v.get("width") or 854),
                      height=int(v.get("height") or 480))
+
+
+def _last_packet_end(path: str) -> float:
+    """Seconds of the last packet across the video+audio streams (0 = unknown).
+
+    A demux-only ffprobe pass (no decoding): ~1-2 s on a multi-minute
+    recording, once per open. Returns the raw latest pts; probe() adds the
+    trailing frame so the timeline ends WITH the last picture.
+    """
+    # NOTE: no -select_streams here: ffprobe N-129308 prints NOTHING for
+    # `-select_streams v:a -show_entries packet=...` (measured 2026-12-11),
+    # so every stream is dumped and filtered below instead
+    cmd = [_resolve("ffprobe"), "-v", "error",
+           "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0",
+           "-i", path]
+    try:
+        p = subproc.run(cmd, capture_output=True, text=True, timeout=300)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0.0
+    if p.returncode != 0:
+        return 0.0
+    last: dict[int, float] = {}
+    for line in p.stdout.splitlines():
+        idx, _, pts = line.strip().partition(",")
+        try:
+            t = float(pts)
+        except ValueError:
+            continue
+        try:
+            i = int(idx)
+        except ValueError:
+            continue
+        if t > last.get(i, -1.0):
+            last[i] = t
+    return max(last.values()) if last else 0.0
 
 
 def _rate(text: str | None) -> Fraction | None:
@@ -198,6 +244,38 @@ def _rate(text: str | None) -> Fraction | None:
         return Fraction(text)
     except (ValueError, ZeroDivisionError):
         return None
+
+
+def _sane_fps(stream: dict, duration_hint: float = 0.0) -> Fraction | None:
+    """Believable frame rate for a real file.
+
+    HEVC/OBS files often report an absurd `r_frame_rate` (seen: `100000/1` on a
+    30 fps recording) which ballooned duration_frames to 5.5 million and hung
+    the timeline (tester crash 2026-12-01). Only 1..240 fps is accepted, the
+    average rate wins, and `nb_frames / duration` is the last resort.
+    """
+    def usable(r) -> Fraction | None:
+        if not r or r <= 0:
+            return None
+        f = float(r)
+        if not 1.0 <= f <= 240.0:
+            return None
+        for whole in (round(f),):            # 29.9999 -> 30
+            if abs(f - whole) < 0.02:
+                return Fraction(whole, 1)
+        return r
+
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        r = usable(_rate(stream.get(key)))
+        if r is not None:
+            return r
+    nb = int(stream.get("nb_frames") or 0)
+    dur = float(stream.get("duration") or duration_hint or 0.0)
+    if nb > 0 and dur > 0:
+        f = nb / dur
+        if 1.0 <= f <= 240.0:
+            return Fraction(round(f))
+    return None
 
 
 def _run_json(args: list[str], path: str) -> dict:
