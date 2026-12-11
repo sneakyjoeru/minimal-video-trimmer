@@ -2,6 +2,548 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.70 — 2026-12-11
+
+### Added
+- **Audio tracks are first-class.** A multi-track source (an OBS replay records
+  Desktop / Game / Mic / Discord…) now lists every track by name in the
+  Precision cut dialog: check the ones to keep, and with two or more checked
+  *Merge selected into one track* sums them into a single audio track (a
+  limiter keeps loud combinations from clipping). The keyframe cut keeps every
+  track as in the source.
+- **The waveform mixes all audio tracks** (up to six), so a 4-track replay
+  shows everything audible together instead of track 0 alone.
+
+### Fixed
+- **The timeline no longer runs past the data.** A recording whose clusters stop
+  early can carry a longer duration in the container header (field case: 359.7 s
+  claimed while every stream ended at 149.2 s), and 58 % of the timeline drew as
+  flat silence. The duration now follows the last packet timestamps; the header
+  only wins when it agrees with them.
+
+## v1.0.69 — 2026-12-03
+
+### Fixed
+- **Only the drawn ✕/≡ badges react to clicks.** The hit box was 20 px wide and
+  spanned the whole bottom band, so a click meant to place the playhead next to
+  a marker could delete that marker — after which “Delete region” marked a span
+  between the remaining markers and a whole marker group turned red. The hit
+  box is now the exact 16 px badge.
+- **Display/model agreement is now asserted in the sweeps**: after every random
+  operation each non-deleted marker interval must paint the plain background —
+  a stale region, a stale hatch or a phantom deletion fails the test.
+
+## v1.0.68 — 2026-12-03
+
+### Fixed (deep marker-state research)
+- **Merging now really happens.** A marker dropped onto (or within one frame
+  of) its neighbour merges into it; the dragged marker disappears at the
+  neighbour's position and the removals are rebuilt from the survivors.
+- **A micro-drag changes nothing.** Pressing the grip and releasing on the same
+  frame used to move a neighbour's region edge (or delete the marker); it is
+  now a strict no-op.
+- **The drag handler wrote the wrong slot.** `marker_moved` indexes the SORTED
+  marker list, but the window kept an unsorted copy — the dragged frame could
+  overwrite a different marker.
+- **Regions are normalised after every mutation**: each deleted region spans
+  exactly one interval between consecutive markers; every region edge is an
+  existing marker; a marker placed inside a removal slices it; deleting a span,
+  removing a marker, undo and merges all rebuild/refresh the hatch and
+  triangles.
+- **A marker placed exactly on an existing marker is a no-op.**
+- **Undo refreshes the hatch/triangles** — they used to stay stale after
+  Ctrl+Z.
+
+### Tested
+- 15 workflow tests incl. 4 random sweeps x 200 ops (add, duplicate add, drag,
+  micro-drag, merge, remove marker, delete/restore, undo) with a screenshot
+  every 20 ops; every step asserts markers unique/sorted, region edges are
+  markers, no overlaps, hatch inside removals, triangles never in kept
+  material, and the render is non-blank.
+
+## v1.0.67 — 2026-12-03
+
+### Fixed
+- **Markers dragged into each other merge instead of corrupting the regions.**
+  One marker disappears, the deleted spans are rebuilt from the surviving
+  markers, and every region edge is always an existing marker — no floating
+  region, no overlap, no “click in the middle deletes the wrong span”.
+- **Removing a marker rebuilds the deletions** the same way, so a region can no
+  longer keep an edge that no longer exists.
+
+### Tested
+- Randomised sweep (120 random operations: place, drag, merge, remove markers,
+  delete/restore/undo) with a screenshot every 24 steps: after EVERY step the
+  markers are unique and sorted, every region edge is a marker, regions never
+  overlap, hatched spans are inside removed regions and triangles never sit in
+  kept material. Screenshots verified and deleted afterwards.
+
+## v1.0.66 — 2026-12-03
+
+### Fixed
+- **The region warning wins over the generic timeline hint.** Hovering a
+  removal the fast cut cannot remove shows “This region is too short …” instead
+  of “Click/drag to seek · wheel to zoom …”, and the normal hint comes back
+  when the cursor leaves the region.
+
+## v1.0.65 — 2026-12-03
+
+### Fixed
+- **No more half-painted removals after marker moves.** The red hatch is now
+  drawn after the waveform (so it shows over the peaks) and each span is
+  intersected with the frames that are STILL deleted before painting, so a
+  moved marker can never leave a stale half-filled region.
+- **Hatch matches the video-background shading**: 4 px stripes with a 9 px
+  step, antialiased, in the region's own darkened red.
+
+### Tested
+- New `tests/test_workflows.py` sweeps the real window: place/move/remove
+  markers, delete/restore/undo regions, delete three regions in a row then
+  remove the middle markers, a region that the fast cut cannot remove, and a
+  real mouse drag of a middle marker far right and back — each step asserts the
+  regions, the hatched spans and the triangles stay consistent and that no
+  deletion is left unmarked.
+
+## v1.0.64 — 2026-12-03
+
+### Fixed
+- **The “cannot be removed by the fast cut” hatch is now subtle and stays
+  inside its region**: thin 1 px diagonal lines in the region's own dark red at
+  low alpha, clipped to that span — no bright lines, no spill into the
+  neighbouring kept audio.
+
+## v1.0.63 — 2026-12-03
+
+### Added
+- **A removal the fast cut cannot remove is marked red-hatched, with a
+  tooltip.** When the keyframe grid cannot split a removal (a single keyframe
+  inside it), the instant cut keeps that span — it is now drawn with a red
+  diagonal hatch from top-left to bottom-right instead of a purple triangle,
+  and hovering it explains: “This region is too short for the keyframe grid —
+  the fast (keyframe) cut cannot remove it. Use the Precision cut.”
+
+## v1.0.62 — 2026-12-03
+
+### Fixed
+- **The keyframe preview follows the purple triangles again.** 1.0.61 made it
+  play the kept spans only, which turned it into plain playback. Each segment
+  is now exactly the instant cut's range: it starts on the keyframe inside the
+  preceding deletion and stops on the keyframe inside the following one.
+  (With a 5 s keyframe grid, an instant cut cannot split inside a 3 s removal —
+  so the removed span between two bounding keyframes is part of the preview,
+  which is exactly what the file will contain.)
+
+## v1.0.61 — 2026-12-03
+
+### Fixed
+- **The keyframe preview no longer plays removed material, at all.** It now
+  plays the kept spans only; the forced GOP snap of an instant cut (which can
+  only start on a keyframe) is what the purple triangles show, not something
+  the preview replays. Verified against the tester's real file (5 s keyframe
+  grid) and a property test over random layouts.
+- **A keyframe sitting exactly on a removed region's far edge is ignored**: it
+  used to make the cut keep the whole removal (region played back while only
+  one triangle was drawn).
+
+## v1.0.60 — 2026-12-03
+
+### Fixed
+- **A removal with no keyframe inside it is no longer played through.** The cut
+  boundaries are confined to the removed regions around each kept span: the
+  start uses the last keyframe inside the preceding removal, the end the first
+  keyframe inside the following removal, and when a removal holds no keyframe
+  the boundary falls back to the removal edge instead of reaching past it into
+  kept material. This is why the last segment kept playing beyond its keyframe.
+- The purple triangles are now derived from the same function as the cut, so
+  the picture cannot disagree with the actual output.
+
+## v1.0.59 — 2026-12-03
+
+### Fixed
+- **The keyframe icon survives every seek now.** The engine's respawn emits
+  `stopped`→`playing` asynchronously, so a synchronous flag around `play()`
+  could never guard it — `stopped` no longer clears the mode at all; only a
+  real finish or an explicit pause does.
+- **A seek during the keyframe preview resumes at the segment's keyframe**, not
+  at the marker position (keyframe segments start on their keyframe, always).
+
+## v1.0.58 — 2026-12-03
+
+### Fixed
+- **Both keyframes of an instant cut now sit INSIDE the removed regions.** When
+  a marker landed exactly on a keyframe, the cut used that boundary keyframe —
+  which lies in the kept span — so the purple triangle appeared in material you
+  keep. The cut and the triangles now step outward to the keyframe inside the
+  removed span on both sides; a keyframe in a kept region is never drawn.
+- Provisional triangles still appear instantly before the keyframe scan
+  finishes, placed just inside the removed span.
+
+## v1.0.57 — 2026-12-03
+
+### Added
+- **Keyframe interval (seconds) in the Precision cut dialog**, defaulting to the
+  source's own GOP when the keyframe scan has run; it becomes `-g <frames>` in
+  the encode (`0` = the encoder's default) and is remembered.
+- **The chosen encoder/GPU is remembered across restarts.**
+
+## v1.0.56 — 2026-12-03
+
+### Fixed
+- **The purple keyframe icon survives a playhead move during the preview.**
+  Seeking respawns the video pipe, which emits `stopped`→`playing`; the mode
+  was cleared on the transient `stopped`, so the pause icon fell back to the
+  plain one. The mode is now kept across respawns and cleared only on a real
+  stop/finish.
+
+## v1.0.55 — 2026-12-03
+
+### Fixed
+- **The keyframe preview keeps its pause icon while it plays.** The engine's
+  respawn emits a `stopped`/`playing` pair on every seek, which reset the
+  transport icon; the mode is now remembered and re-applied.
+
+### Added
+- **Hold Space for half a second** to start the keyframe preview, exactly like
+  holding the play button; a tap still toggles normal playback.
+
+## v1.0.54 — 2026-12-03
+
+### Fixed
+- **Keyframe preview finally plays video in removed regions.** Its ranges
+  legitimately begin inside removed spans, but the engine's deleted-region
+  skip reinterpreted them and never spawned the pipe — that was the "no video,
+  audio from 0" you saw when the playhead sat between a keyframe and a marker.
+  The keyframe engine now trusts its explicit ranges.
+- **Audio seeks clamp to the media duration**, so a position past the end can
+  no longer wrap back to the start.
+
+## v1.0.53 — 2026-12-03
+
+### Fixed
+- **Keyframe playback starts on the keyframe**, not at the marker/playhead
+  inside the span: the preview's first frame is the same keyframe the instant
+  cut starts on (the purple triangle), so what you see matches the file you get.
+  The seek-during-playback fix from 1.0.52 is unchanged.
+
+## v1.0.52 — 2026-12-03
+
+### Fixed
+- **Seeking during playback lands on a frame the current engine can play.**
+  A seek into a removed span left the video pipe empty — picture stuck, sound
+  still running, the button flipping back to the idle state. The seek target is
+  now resolved into the engine's own ranges (keyframe mode included); when
+  nothing playable remains ahead, playback stops cleanly instead of half
+  running.
+
+## v1.0.51 — 2026-12-03
+
+### Fixed
+- **Keyframe playback starts at the playhead.** It used the segment's first
+  keyframe, so pressing play mid-file jumped to the start of a long segment —
+  audio began there while the picture showed nothing. The segment END stays
+  keyframe-snapped; the start is the playhead (clamped into the segment, with a
+  guard against a degenerate tail).
+
+## v1.0.50 — 2026-12-03
+
+### Changed
+- **Marker ✕/≡ badges moved to the bottom of the marker line** (they used to
+  sit at the top of the timeline); hit-testing follows them.
+
+### Fixed
+- **Clicking a cut button while its green tick is up opens the finished file's
+  folder** — both buttons now do this, and the Precision button no longer opens
+  the settings dialog during that 3-second window.
+
+## v1.0.49 — 2026-12-03
+
+### Fixed
+- **Window margins restored**: only the gaps *between* the rows are 4 px; the
+  default margins are back, so the play and cut buttons keep their distance
+  from the window border (they had been pulled too close).
+
+## v1.0.48 — 2026-12-03
+
+### Changed
+- **Fixed 150 px timeline band** (was a stretchy 120–170): leftover space no
+  longer appears above or below the peaks — the preview takes every spare pixel.
+- **4 px gaps** between the preview, the button row, the timeline and the bottom
+  row, with 4 px window margins.
+
+## v1.0.47 — 2026-12-03
+
+### Changed
+- **No space left at the top of the timeline**: the time badge sits at y=0 of
+  the timeline region, and the waveform, marker lines and playhead head start
+  immediately below it (28 px strip). The band is capped tighter (120–170 px)
+  so the preview keeps the spare height.
+
+## v1.0.46 — 2026-12-03
+
+### Changed
+- **Timeline keeps a compact band** (140–190 px): the window's spare height now
+  goes to the preview instead of being split into empty space above and below
+  the peaks. Alignment is unchanged — badge strip on top, then peaks, marker
+  lines and the playhead head on one line.
+
+## v1.0.45 — 2026-12-03
+
+### Changed
+- **Tighter timeline top strip**: the reserved area for the time badge is 34 px
+  instead of 56, so the dead space between the badge and the button row is
+  gone; peaks, marker lines and the playhead head all stay on the same line at
+  the strip's bottom, and the minimum timeline height dropped to 140 px.
+
+## v1.0.44 — 2026-12-02
+
+### Fixed
+- **Layout aligned for real**: the peaks, the marker lines and the playhead
+  head all start at the same line — the bottom of the reserved time-badge
+  strip — so the playhead head ends exactly at the marker's top, never below
+  the top of the peaks. The badge lives entirely above that line.
+- **The v1 badge animation is back**: click grows the badge to ~1.45× while it
+  fades out; after the animation it stays hidden until the cursor leaves and
+  returns.
+
+## v1.0.43 — 2026-12-01
+
+### Changed
+- **Timeline grew a reserved strip for the time badge**: the playhead head and
+  the marker badges start at the same line, below the strip, and the badge
+  lives entirely inside it (min timeline height 160 px).
+- **No animation after the badge click** — it copies, hides, and returns only
+  after the cursor leaves and comes back.
+
+## v1.0.42 — 2026-12-01
+
+### Fixed
+- **The playhead time badge is back as it was.** It is painted inside the
+  timeline (the reliable v1 approach), sits ABOVE the playhead head, copies the
+  time on click with the grow-and-fade animation, and does not re-appear until
+  the cursor leaves and returns. The flaky floating tool window is retired.
+
+## v1.0.41 — 2026-12-01
+
+### Fixed
+- **The updater no longer closes the app by itself.** Clicking “Update to vX”
+  queues the job and the button reverts to “Install ffmpeg” immediately; the
+  updater script downloads the release right away, then WAITS until the app is
+  closed, swaps the files and starts the new build.
+
+## v1.0.40 — 2026-12-01
+
+### Fixed
+- **Cancel during a cut actually cancels.** The Precision button doubled as
+  Cancel but a click re-opened the settings dialog instead of stopping ffmpeg;
+  it now requests the cancel, the label stays “Cancelling…”, and a user cancel
+  shows no error dialog.
+- Changelog/version test reads UTF-8 on every platform.
+
+## v1.0.39 — 2026-12-01
+
+### Fixed / faster
+- **The playhead time popup now reliably appears**: an 80 ms poll enforces it
+  from the hover position instead of relying on signal transitions, and it is
+  parented so it never leaks or faults on close.
+- **Timeline clicks no longer block the GUI**: the source is probed once per
+  load (was an ffprobe spawn per click), scrub positions inside a window paint
+  from the cache, and a miss starts ONE background worker whose newest result
+  is painted by a timer — the exact-frame ffmpeg never runs on the GUI thread.
+
+## v1.0.38 — 2026-12-01
+
+### Fixed
+- **A HEVC/OBS recording that reports an absurd frame rate no longer hangs the
+  app.** `probe` now rejects implausible rates (that file claims
+  `r_frame_rate=100000/1` for a 30 fps video, which inflated the frame count to
+  5.5 million), prefers the average rate and falls back to `nb_frames /
+  duration`. On the tester's file: 5,528,564 frames → **1,659**, timeline
+  builds instantly, keyframe cut 0.2 s, precision cut 4.7 s.
+
+## v1.0.37 — 2026-12-01
+
+### Fixed
+- **The playhead time popup is back.** It is a real tool window now (the
+  `Qt.ToolTip` flavour was auto-hidden by the platform in 1.0.36), raised above
+  the timeline when it appears, and it still copies the time on click.
+
+## v1.0.36 — 2026-12-01
+
+### Fixed
+- **Version reporting**: the binary carries the release number now
+  (`app/version.py`, checked against the changelog by a test), so the app can no
+  longer think an older build is installed and offer to upgrade itself.
+- **Timeline navigation has priority after a file loads**: the keyframe scan,
+  the scrub prefetch and the update check run at low OS priority and start only
+  after the waveform is up, so scrubbing gets the disk and CPU first.
+
+## v1.0.35 — 2026-12-01
+
+### Fixed
+- **Time-popup click animation restored**: the popup now grows to ~1.45× while
+  fading out, anchored at its centre (the previous version shrank it and walked
+  it to the top-right). It is a frameless tool window above the timeline, so
+  the fade is a real window-opacity animation.
+
+## v1.0.34 — 2026-12-01
+
+### Fixed
+- **macOS build started again.** The Finder “Open with” event wiring is now
+  optional and wrapped: a platform class/plugin problem can never stop the
+  window from opening. New `--startup-check` builds the window headlessly and
+  prints `startup ok` (verified on macOS: `startup ok`, exit 0).
+- **Precision cut into mp4 no longer fails on subtitles**: ASS/PGS streams are
+  dropped for non-matroska targets instead of being copied, which aborted the
+  muxer with “Invalid argument” and an empty file.
+- **The CPU fallback really uses H.264.** An HEVC source retried with the same
+  encoder key resolved back to libx265, so the retry failed identically.
+
+## v1.0.33 — 2026-12-01
+
+### Added
+- **Open-with support**: the app takes a video path and registers itself per
+  user (`--register-openwith`): Windows `HKCU\Software\Classes\Applications`
+  + `OpenWithProgids` for the common video extensions, Linux desktop entry with
+  `Exec="…" %f` (video MIME types), macOS via the bundle and `QFileOpenEvent`.
+- **Time popup above the timeline** on the playhead's x; it stays reachable
+  while the cursor moves to it, copies the time on click and does not pop back
+  up until the cursor leaves.
+- **Yellow self-update button**: when a newer GitHub release exists the
+  Install-ffmpeg button becomes `Update to vX` (yellow text); pressing it
+  downloads the build, hands over to a script that waits for the app to exit,
+  swaps the files and restarts it. The check runs after a video is loaded, so
+  launch stays instant.
+- **Precision-cut settings window**: resolution, fps, video and audio bitrate,
+  source defaults, persisted presets, Original button, Render above the button.
+
+### Changed
+- **Keyframe triangles are placed once at the real keyframe positions** — no
+  more left-to-right crawl while the scan streams in.
+- **Keyframe playback uses the real keyframe boundaries** on both sides of a
+  segment, and **the next segment is prebuffered** so the jump has no stall.
+- A cut retries on `libx264` when a GPU encoder writes nothing, the error text
+  names the reason, and the precision format follows the source container.
+
+## v1.0.32 — 2026-12-01
+
+### Changed
+- **The playhead time badge sits above the playhead head** (the head circle
+  moved below the badge zone) and **a click plays a short grow-and-fade
+  animation** while the time is copied.
+
+## v1.0.31 — 2026-12-01
+
+### Added
+- **Time badge above the playhead.** Hover near the playhead line and a small
+  badge shows the current time (`h:mm:ss.mmm`); clicking it copies that time.
+- **Jump-to-time field right of Undo.** Paste the copied time (or type one:
+  `h:mm:ss.mmm`, `mm:ss`, plain seconds — hours supported) and press Enter to
+  move the playhead there; an unparsable value is marked red and ignored.
+
+## v1.0.30 — 2026-12-01
+
+### Changed
+- **Smoother timeline scrubbing via window prefetch (not GPU).** Measured on a
+  1080p H.264 file: one still per scrub position costs 337 ms, hardware decode
+  makes it *worse* (633–1093 ms, device init dominates), while decoding a 2 s
+  window of frames in ONE process costs 28 ms per still. The preview now keeps
+  a small LRU of frames around the playhead, so positions inside it paint
+  without spawning ffmpeg (measured 0 ms per position vs 245 ms).
+
+## v1.0.29 — 2026-11-30
+
+### Fixed
+- **A hardware encoder that writes nothing no longer wastes the cut.** When the
+  selected GPU encoder fails (empty output, “Nothing was written into output
+  file… Conversion failed!”, seen with NVENC on a tester's laptop) the cut is
+  retried once with `libx264`, so the file is still produced.
+- **The error message now names the reason** (e.g. “OpenEncodeSessionEx
+  failed”, “Nothing was written…”) instead of only ffmpeg's tail.
+
+## v1.0.28 — 2026-11-30
+
+### Fixed
+- **Precision-cut progress no longer sits at 0%.** The encoder path never fed
+  the progress callback (only the stream-copy path did), so the button showed
+  `Cancel (0%)` for the whole encode; it now follows ffmpeg's `-progress`.
+
+### Added
+- **Press the cut button again during the 3-second “Done” tick** and the
+  folder containing the finished file opens instead of starting another cut.
+
+## v1.0.27 — 2026-11-30
+
+### Fixed
+- Precision cut keeps the source container (webm → VP9/Opus).
+
+## v1.0.26 — 2026-11-30
+
+### Fixed
+- **Precision cut keeps the source's format.** A `.webm` source is re-encoded
+  to VP9 + Opus *inside webm* instead of failing with "Invalid argument"
+  (webm cannot carry H.264/AAC); `.mp4` stays `.mp4`, `.mkv` stays `.mkv`.
+  Matroska is used only as the fallback when the format cannot hold the chosen
+  codecs.
+
+## v1.0.25 — 2026-11-30
+
+### Fixed
+- **Sound stops at the last kept span.** With a removed region at the end of
+  the file the engine stayed in "playing" with no pipe after the final segment,
+  so the audio kept running past the cut; the engine now reports `finished`
+  when no kept range remains, and the window stops the audio and resets the
+  transport icon on that signal.
+
+## v1.0.24 — 2026-11-30
+
+### Changed
+- **One play button.** The separate keyframe-preview button is gone: a short
+  click plays the frame-accurate result, **holding the button for half a
+  second** plays the keyframe-cut preview (the tooltip says so, and while it
+  runs the icon turns purple).
+
+## v1.0.23 — 2026-11-30
+
+### Changed
+- **Install ffmpeg** moved to the far right of the button line.
+
+### Fixed
+- **The Precision window shows the source's real bitrates.** The video bitrate
+  is the stream's own rate (or file rate minus audio when the container hides
+  it) and the audio rate comes from the stream entry, instead of falling back
+  to a constant 1000/128 — verified against ffprobe on freshly encoded files.
+- **Seeking during playback no longer freezes the window.** Every seek killed
+  the old pipe and waited up to 2 s for ffmpeg plus 3 s joining the reader, all
+  on the GUI thread; the child is now polled briefly (≈200 ms measured for a
+  seek while playing) and the reader join is capped at half a second.
+
+## v1.0.22 — 2026-11-30
+
+### Fixed
+- **Playing from the middle no longer restarts at the beginning.** The video
+  pipe was spawned at the start of the kept segment and ffmpeg decoded
+  everything up to the playhead, so a mid-file play looked like it jumped to
+  the start while the audio (which is seeked properly) stayed correct. The pipe
+  is now seeked to the playhead itself. Both play buttons use the playhead; a
+  marker stays a mark and does not move it.
+
+## v1.0.20 — 2026-11-30
+
+### Fixed
+- **Settings window opens on the right screen**: its position is clamped into
+  the available geometry of the screen the Precision button is on (macOS put it
+  on another display).
+- **Purple triangles mark real keyframes**: both boundaries of every kept range
+  (the keyframe before its start and the keyframe after its end), and keyframe
+  detection now parses ffprobe's one-value-per-line output, so the times are
+  right on every platform.
+- **Dragging a marker moves its deleted regions** — a marker is a cut
+  boundary, so the regions that started/ended on it follow, and the keyframe
+  preview is recomputed.
+- **No hang when everything is deleted**: pressing play with no kept ranges
+  shows a message instead of starting an engine with nothing to read (black
+  picture, sound playing, frozen UI).
+
 ## v1.0.19 — 2026-11-30
 
 ### Added
