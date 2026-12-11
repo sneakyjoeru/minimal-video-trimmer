@@ -2,6 +2,25 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.72 — 2026-12-12
+
+### Changed
+- **Waveform overlay instead of lanes**: the first audio track fills the
+  envelope as before; every further track draws on top of it as a coloured
+  contour line (top AND bottom), no fill. All tracks share ONE auto-gain, so
+  their volume differences stay visible — with per-track gains every track
+  normalised to the same height and the contours stacked on a single row.
+  Track names label the base and each overlay in its own colour.
+
+### Fixed
+- **The Precision cut applies the audio track selection on an UNCUT file.**
+  Rendering a file with no removed ranges took the byte-identical copy fast
+  path, which silently ignored the dialog's track checkboxes and Merge — the
+  output was the source, audio unchanged (owner report 2026-12-11: the track
+  checks arrived, the rendered audio looked the same as before). A selection
+  that differs from "all tracks", or Merge over 2+ tracks, now forces the
+  filtered re-encode; an unchanged selection still uses the instant copy.
+
 ## v1.0.71 — 2026-12-11
 
 ### Added
