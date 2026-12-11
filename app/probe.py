@@ -234,7 +234,29 @@ def _last_packet_end(path: str) -> float:
             continue
         if t > last.get(i, -1.0):
             last[i] = t
-    return max(last.values()) if last else 0.0
+    best = max(last.values()) if last else 0.0
+    if best > 0:
+        return best
+    # retry without the stream index: some ffprobe builds emit the packet
+    # rows in another shape (one field per line), which parsed to nothing and
+    # left the container's over-claimed duration uncorrected — the timeline
+    # then ran past the audio with a flat tail (owner report 2026-12-12)
+    cmd2 = [_resolve("ffprobe"), "-v", "error",
+            "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+            "-i", path]
+    try:
+        p2 = subproc.run(cmd2, capture_output=True, text=True, timeout=300)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0.0
+    if p2.returncode != 0:
+        return 0.0
+    for line in p2.stdout.splitlines():
+        try:
+            t = float(line.strip())
+        except ValueError:
+            continue
+        best = max(best, t)
+    return best
 
 
 def _rate(text: str | None) -> Fraction | None:
