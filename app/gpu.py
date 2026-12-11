@@ -80,6 +80,12 @@ def encoder_args(encoder: str, gpu_index: int | None = None):
         raise ValueError(f"unknown encoder {encoder!r}")
     codec, extra = ENCODERS[encoder]
     extra = list(extra)
+    if codec == "hevc_videotoolbox" and encoder == "vt":
+        # an HEVC source with the VideoToolbox pick encodes hevc_videotoolbox,
+        # which rejects the h264 "-rc vbr" spelling: the encode then failed
+        # and the CPU retry made macOS look like it never used the GPU
+        # (owner 2026-12-12: "at macos it keeps using CPU")
+        extra = list(ENCODERS["vt_hevc"][1])
     if gpu_index is not None:
         if encoder == "nvenc":
             extra += ["-gpu", str(gpu_index)]
