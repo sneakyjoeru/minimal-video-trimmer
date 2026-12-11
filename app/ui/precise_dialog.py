@@ -51,7 +51,8 @@ def source_values(info) -> dict:
         vk = max(400, int(getattr(info, "bitrate_kbps", 0) or 1000))
     ak = next((k for k in audio_kbps if k > 0), 128)
     return {"height": int(v.get("height") or info.height or 720),
-            "fps": fps, "video_kbps": int(vk), "audio_kbps": int(ak)}
+            "fps": fps, "video_kbps": int(vk), "audio_kbps": int(ak),
+            "target_mb": 0.0}          # off: the source bitrate decides
 
 
 def saved_values() -> dict | None:
@@ -76,6 +77,7 @@ def saved_values() -> dict | None:
                 "fps": float(s.value("precise/fps")),
                 "video_kbps": int(s.value("precise/video_kbps")),
                 "audio_kbps": int(s.value("precise/audio_kbps")),
+                "target_mb": float(s.value("precise/target_mb") or 0.0),
                 "keyframe_sec": float(s.value("precise/keyframe_sec") or 0.0),
                 "audio_tracks": tracks,
                 "audio_merge": merge}
@@ -123,12 +125,30 @@ class PreciseCutDialog(QDialog):
         self.spin_a = QSpinBox()
         self.spin_a.setRange(32, 1536)
         self.spin_a.setSuffix(" kbit/s")
+        # target file size (owner 2026-12-12): a size in MB derives the video
+        # bitrate (minus the audio share); editing either bitrate moves the
+        # size back, so all three stay in sync while the window is open
+        self.spin_t = QDoubleSpinBox()
+        self.spin_t.setRange(0.0, 100_000.0)
+        self.spin_t.setDecimals(1)
+        self.spin_t.setSuffix(" MB")
+        self.spin_t.setSpecialValueText("off (source bitrate)")
+        self.spin_t.setToolTip(
+            "Target file size: derives the video bitrate from the duration "
+            "(audio share subtracted). Below 51 MB the audio bitrate drops a "
+            "little to keep the size. Edit a bitrate and the size follows.")
+        self._dur = float(getattr(info, "duration_sec", 0.0) or 0.0)
+        self._sync_guard = False
+        self.spin_t.valueChanged.connect(self._on_target_changed)
+        self.spin_v.valueChanged.connect(self._on_bitrate_changed)
+        self.spin_a.valueChanged.connect(self._on_bitrate_changed)
 
         form = QFormLayout()
         form.addRow("Vertical resolution", self.spin_h)
         form.addRow("Frame rate", self.spin_fps)
         form.addRow("Video bitrate", self.spin_v)
         form.addRow("Audio bitrate", self.spin_a)
+        form.addRow("Target size", self.spin_t)
         form.addRow("Keyframe interval", self.spin_gop)
 
         # audio track selection (owner 2026-12-11): a 4-track OBS replay lists
@@ -187,12 +207,50 @@ class PreciseCutDialog(QDialog):
     def load_source(self):
         self.set_values(self.source)
 
+    def _n_out(self) -> int:
+        """Audio streams the output will carry (checked tracks, merge = 1)."""
+        if self.chk_merge.isEnabled() and self.chk_merge.isChecked():
+            return 1
+        return max(1, len([cb for cb in self.track_boxes if cb.isChecked()]))
+
+    def _on_target_changed(self, mb: float) -> None:
+        if self._sync_guard or mb <= 0 or self._dur <= 0:
+            return
+        self._sync_guard = True
+        try:
+            audio = self.spin_a.value()
+            if mb < 51.0:            # small targets: trim the audio a little
+                audio = max(96, int(audio * 0.75))
+            self.spin_a.setValue(audio)
+            video = max(50, round((mb * 8.0 * 1000.0
+                                   - audio * self._n_out()) / self._dur))
+            self.spin_v.setValue(video)
+        finally:
+            self._sync_guard = False
+
+    def _on_bitrate_changed(self) -> None:
+        if self._sync_guard or self.spin_t.value() <= 0 or self._dur <= 0:
+            return
+        self._sync_guard = True
+        try:
+            mb = round((self.spin_v.value()
+                        + self.spin_a.value() * self._n_out())
+                       * self._dur / 8000.0, 1)
+            self.spin_t.setValue(mb)
+        finally:
+            self._sync_guard = False
+
     def set_values(self, values: dict):
-        self.spin_h.setValue(int(values["height"]))
-        self.spin_fps.setValue(float(values["fps"]))
-        self.spin_v.setValue(int(values["video_kbps"]))
-        self.spin_a.setValue(int(values["audio_kbps"]))
-        self.spin_gop.setValue(float(values.get("keyframe_sec", 0.0) or 0.0))
+        self._sync_guard = True
+        try:
+            self.spin_h.setValue(int(values["height"]))
+            self.spin_fps.setValue(float(values["fps"]))
+            self.spin_v.setValue(int(values["video_kbps"]))
+            self.spin_a.setValue(int(values["audio_kbps"]))
+            self.spin_gop.setValue(float(values.get("keyframe_sec", 0.0) or 0.0))
+            self.spin_t.setValue(float(values.get("target_mb", 0.0) or 0.0))
+        finally:
+            self._sync_guard = False
         tracks = values.get("audio_tracks")
         if tracks is not None and self.track_boxes:
             sel = set(tracks)
@@ -205,6 +263,7 @@ class PreciseCutDialog(QDialog):
         return {"height": self.spin_h.value(), "fps": self.spin_fps.value(),
                 "video_kbps": self.spin_v.value(),
                 "audio_kbps": self.spin_a.value(),
+                "target_mb": self.spin_t.value(),
                 "keyframe_sec": self.spin_gop.value(),
                 "audio_tracks": [a for a, cb in enumerate(self.track_boxes)
                                  if cb.isChecked()],
