@@ -8,9 +8,10 @@ videos and app restarts (QSettings), and "Original" restores the source values.
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QSettings, Qt
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QHBoxLayout, QPushButton,
-                               QSpinBox, QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFormLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QPushButton, QSpinBox,
+                               QVBoxLayout)
 
 
 def qsettings() -> QSettings:
@@ -18,14 +19,37 @@ def qsettings() -> QSettings:
 
 
 def source_values(info) -> dict:
-    """The source's own values — the default and what "Original" restores."""
+    """The source's own values — the default and what "Original" restores.
+
+    The VIDEO bitrate is the source's own: the stream's `bit_rate` when the
+    container reports it, otherwise the file bitrate minus the audio tracks
+    (mkv rarely reports per-stream rates). Verified against a re-encode of
+    known bitrate in the tests (owner 2026-11-30).
+    """
     from ..finalize import source_video, _kbps
     v = source_video(info)
     fps = float(info.fps) if info.fps else 25.0
+
+    # audio rates: the raw stream entries carry bit_rate even when the
+    # shortened audio_tracks dicts do not (owner 2026-11-30)
+    audio_streams = [st for st in info.streams
+                     if st.get("codec_type") == "audio"]
+    audio_kbps = [_kbps(st, 0) for st in audio_streams] or \
+        [_kbps(t, 0) for t in info.audio_tracks]
+    known_audio = sum(k for k in audio_kbps if k > 0)
     vk = _kbps(v, 0)
-    if vk < 100:
+    if vk < 100:                       # no per-stream rate: derive from the file
+        try:
+            import os
+            size = os.path.getsize(info.path)
+            dur = float(info.duration_sec or 0)
+            total = int(size * 8 / dur / 1000) if dur > 0 else 0
+            vk = max(0, total - known_audio)
+        except OSError:
+            vk = 0
+    if vk < 100:                       # last resort
         vk = max(400, int(getattr(info, "bitrate_kbps", 0) or 1000))
-    ak = _kbps(info.audio_tracks[0], 128) if info.audio_tracks else 128
+    ak = next((k for k in audio_kbps if k > 0), 128)
     return {"height": int(v.get("height") or info.height or 720),
             "fps": fps, "video_kbps": int(vk), "audio_kbps": int(ak)}
 
@@ -35,10 +59,26 @@ def saved_values() -> dict | None:
     if not s.value("precise/height"):
         return None
     try:
+        raw = s.value("precise/audio_tracks")
+        tracks = None
+        if raw is not None and raw != "":
+            txt = raw if isinstance(raw, str) else \
+                ",".join(str(x) for x in raw)
+            tracks = [int(x) for x in txt.split(",") if x != ""] or None
+        # QSettings hands bools back as "true"/"false" STRINGS on some
+        # backends: bool("false") would be True
+        raw_merge = s.value("precise/audio_merge")
+        if isinstance(raw_merge, str):
+            merge = raw_merge.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            merge = bool(raw_merge)
         return {"height": int(s.value("precise/height")),
                 "fps": float(s.value("precise/fps")),
                 "video_kbps": int(s.value("precise/video_kbps")),
-                "audio_kbps": int(s.value("precise/audio_kbps"))}
+                "audio_kbps": int(s.value("precise/audio_kbps")),
+                "keyframe_sec": float(s.value("precise/keyframe_sec") or 0.0),
+                "audio_tracks": tracks,
+                "audio_merge": merge}
     except (TypeError, ValueError):
         return None
 
@@ -46,14 +86,17 @@ def saved_values() -> dict | None:
 def store_values(values: dict) -> None:
     s = qsettings()
     for k, v in values.items():
+        if isinstance(v, (list, tuple)):     # QSettings stores lists poorly
+            v = ",".join(str(x) for x in v)  # across backends: use a string
         s.setValue(f"precise/{k}", v)
 
 
 class PreciseCutDialog(QDialog):
-    def __init__(self, info, parent=None):
+    def __init__(self, info, parent=None, source_keyframe_sec: float = 0.0):
         super().__init__(parent)
         self.setWindowTitle("Precision cut settings")
         self.source = source_values(info)
+        self.source["keyframe_sec"] = float(source_keyframe_sec or 0.0)
         start = saved_values() or dict(self.source)
 
         self.spin_h = QSpinBox()
@@ -67,6 +110,16 @@ class PreciseCutDialog(QDialog):
         self.spin_v = QSpinBox()
         self.spin_v.setRange(50, 200_000)
         self.spin_v.setSuffix(" kbit/s")
+        self.spin_gop = QDoubleSpinBox()
+        self.spin_gop.setRange(0.0, 30.0)
+        self.spin_gop.setDecimals(1)
+        self.spin_gop.setSingleStep(0.5)
+        self.spin_gop.setSuffix(" s")
+        self.spin_gop.setSpecialValueText("encoder default")
+        self.spin_gop.setToolTip(
+            "Keyframe interval for the re-encode (0 = the encoder's own "
+            "default). Shorter intervals make later keyframe cuts land closer "
+            "to the wanted frame.")
         self.spin_a = QSpinBox()
         self.spin_a.setRange(32, 1536)
         self.spin_a.setSuffix(" kbit/s")
@@ -76,6 +129,35 @@ class PreciseCutDialog(QDialog):
         form.addRow("Frame rate", self.spin_fps)
         form.addRow("Video bitrate", self.spin_v)
         form.addRow("Audio bitrate", self.spin_a)
+        form.addRow("Keyframe interval", self.spin_gop)
+
+        # audio track selection (owner 2026-12-11): a 4-track OBS replay lists
+        # Desktop/Game/Mic/Discord by name; checked tracks go into the output,
+        # 2+ checked with Merge on become ONE mixed track
+        self.track_boxes: list[QCheckBox] = []
+        group = QGroupBox("Audio tracks")
+        gbox = QVBoxLayout(group)
+        for a, t in enumerate(info.audio_tracks):
+            cb = QCheckBox(str(t.get("name") or f"Track {a + 1}"))
+            cb.setChecked(True)
+            cb.setToolTip("%s · %s ch · %d kHz" % (
+                t.get("codec") or "?", t.get("channels") or 0,
+                int(t.get("sample_rate") or 0) // 1000))
+            self.track_boxes.append(cb)
+            gbox.addWidget(cb)
+        self.chk_merge = QCheckBox("Merge selected into one track")
+        self.chk_merge.setToolTip(
+            "Sum the checked tracks into a single audio track (a limiter keeps "
+            "loud combinations from clipping). Off: every checked track stays "
+            "its own output stream.")
+        self.chk_merge.setEnabled(len(info.audio_tracks) > 1)
+        gbox.addWidget(self.chk_merge)
+        if not info.audio_tracks:
+            gbox.addWidget(QLabel("This file has no audio tracks."))
+        hint = QLabel("Checked tracks are written to the output; the keyframe "
+                      "cut keeps every track as in the source.")
+        hint.setWordWrap(True)
+        gbox.addWidget(hint)
 
         self.btn_original = QPushButton("Original")
         self.btn_original.setToolTip(
@@ -98,6 +180,7 @@ class PreciseCutDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        layout.addWidget(group)
         layout.addLayout(row)
         self.set_values(start)
 
@@ -109,16 +192,41 @@ class PreciseCutDialog(QDialog):
         self.spin_fps.setValue(float(values["fps"]))
         self.spin_v.setValue(int(values["video_kbps"]))
         self.spin_a.setValue(int(values["audio_kbps"]))
+        self.spin_gop.setValue(float(values.get("keyframe_sec", 0.0) or 0.0))
+        tracks = values.get("audio_tracks")
+        if tracks is not None and self.track_boxes:
+            sel = set(tracks)
+            for a, cb in enumerate(self.track_boxes):
+                cb.setChecked(a in sel)
+        self.chk_merge.setChecked(
+            bool(values.get("audio_merge")) and self.chk_merge.isEnabled())
 
     def values(self) -> dict:
         return {"height": self.spin_h.value(), "fps": self.spin_fps.value(),
                 "video_kbps": self.spin_v.value(),
-                "audio_kbps": self.spin_a.value()}
+                "audio_kbps": self.spin_a.value(),
+                "keyframe_sec": self.spin_gop.value(),
+                "audio_tracks": [a for a, cb in enumerate(self.track_boxes)
+                                 if cb.isChecked()],
+                "audio_merge": bool(self.chk_merge.isChecked() and
+                                    self.chk_merge.isEnabled())}
 
     def place_above(self, button, gap: int = 8) -> None:
-        """Put the Render button right above `button` in the main window."""
+        """Put the Render button right above `button`, on the SAME screen.
+
+        On macOS the unclamped global position landed the window on another
+        display (owner report 2026-11-30), so the position is clamped into the
+        available geometry of the screen the button is on.
+        """
         self.adjustSize()
         top_left = button.mapToGlobal(QPoint(button.width() - self.width(), 0))
         x = top_left.x()
         y = top_left.y() - self.height() - gap
+
+        from PySide6.QtGui import QGuiApplication
+        screen = button.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            g = screen.availableGeometry()
+            x = min(max(x, g.left() + 8), g.right() - self.width() - 8)
+            y = min(max(y, g.top() + 8), g.bottom() - self.height() - 8)
         self.move(max(0, x), max(0, y))
