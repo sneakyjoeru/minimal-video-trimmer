@@ -6,13 +6,14 @@ from __future__ import annotations
 
 from fractions import Fraction
 
-from PySide6.QtCore import QPoint, Qt, QRect, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, QTimer, Signal, Qt
 from PySide6.QtGui import (QBrush, QColor, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPolygon, QWheelEvent)
 from PySide6.QtWidgets import QWidget, QSizePolicy
 
 from ..model import TRACK_COLORS, TrimModel
-from ..waveform import Waveform, column_indices, normalise_gain
+from ..waveform import (TrackWave, Waveform, column_indices,
+                        normalise_gain)
 
 MIN_SPAN = 0.02  # 20 ms zoom clamp (PLAN §3)
 LANE_ALPHA = 88  # QColor.setAlpha(88) — "half-transparent"
@@ -39,8 +40,19 @@ PEN_HEAD = QPen(WHITE, 2)
 BRUSH_HEAD = QBrush(WHITE)
 WAVE_TOP = QColor(96, 165, 250)      # soft blue envelope
 WAVE_BOT = QColor(37, 99, 235)
+# one colour pair per lane, in track order (owner 2026-12-11: six tracks at
+# once must stay distinguishable): blue, green, amber, pink, violet, teal
+WAVE_PALETTE = [
+    (QColor(96, 165, 250), QColor(37, 99, 235)),
+    (QColor(110, 231, 183), QColor(5, 150, 105)),
+    (QColor(252, 211, 77), QColor(217, 119, 6)),
+    (QColor(249, 168, 212), QColor(219, 39, 119)),
+    (QColor(196, 181, 253), QColor(124, 58, 237)),
+    (QColor(153, 246, 228), QColor(13, 148, 136)),
+]
 CENTER_LINE = QColor(120, 120, 130, 120)
 PEN_CENTER = QPen(CENTER_LINE, 1)
+PEN_LANE_SEP = QPen(QColor(64, 64, 68), 1)
 MARKER_COLOR = QColor(250, 204, 21)          # amber, distinct from lanes
 PEN_MARKER = QPen(MARKER_COLOR, 2, Qt.DashLine)
 PEN_MARKER_TEXT = QPen(MARKER_COLOR, 1)
@@ -52,16 +64,24 @@ PEN_MARKER_BADGE_TEXT = QPen(QColor(250, 204, 21), 1)
 class WaveformWidget(QWidget):
     """Timeline view; emits seek_requested(frame) for click/drag playhead moves."""
 
+    BADGE_STRIP = 28        # top strip: the badge sits at y=0 inside it
+    HEAD_Y = BADGE_STRIP + 4  # head circle centre -> its TOP = BADGE_STRIP
+
     seek_requested = Signal(int)   # source frame the user asked to seek to
     view_changed = Signal(float, float)
     marker_close_requested = Signal(int)   # index into sorted markers
     marker_moved = Signal(int, int)        # (index into sorted markers, frame)
     marker_add_requested = Signal(int)     # double-click at this frame
     region_right_clicked = Signal(int)     # right-click: delete/restore region
+    timecode_clicked = Signal(float)       # popup clicked -> copy the time
+    playhead_hover_changed = Signal(bool)  # cursor near the playhead line
     markers_settled = Signal()             # marker drag released
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # hover positions drive the time badge: without tracking, Qt only sends
+        # mouse moves while a button is held (owner 2026-12-01)
+        self.setMouseTracking(True)
         self._wf: Waveform | None = None
         self._model: TrimModel | None = None
         self._view: tuple[float, float] = (0.0, 0.0)   # seconds
@@ -71,7 +91,16 @@ class WaveformWidget(QWidget):
         self._markers: list[float] = []        # pending marker times (source s)
         self._marker_xs: list[float] = []      # paint-time x of each marker
         self._cut_points: list[float] = []     # where a keyframe cut lands (s)
+        self._unremovable: list[tuple[int, int]] = []   # frames a fast cut keeps
+        self._base_tooltip = ""                # the widget's normal hint
         self._drag_marker: int | None = None   # marker being dragged by its grip
+        self._hover_x: float | None = None     # cursor position (badge shown)
+        self._badge_rect = None                # painted time badge hit area
+        self._badge_anim: float | None = None  # 0..1 grow+fade after a click
+        self._badge_suppress = False          # until the cursor leaves
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._anim_step)
         self._press_x: float | None = None     # where the left press started
         self._dragged = False                  # left drag happened since press
         self._pan_armed = False                # button held: drag = pan
@@ -79,7 +108,7 @@ class WaveformWidget(QWidget):
         self._pan_origin_view: tuple[float, float] = (0.0, 0.0)
         self._drag_seek = False
         self._drag_pan_origin_x: int | None = None
-        self.setMinimumHeight(140)
+        self.setMinimumHeight(150)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     # --- state ---------------------------------------------------------------
@@ -97,6 +126,29 @@ class WaveformWidget(QWidget):
         start (owner 2026-11-29)."""
         self._cut_points = list(points)
         self.update()
+
+    def set_unremovable_regions(self, spans: list[tuple[int, int]]) -> None:
+        """Removed spans the KEYFRAME cut cannot remove (frames): hatched red
+        and explained by a tooltip (owner 2026-12-03)."""
+        self._unremovable = list(spans)
+        self.update()
+
+    def setToolTip(self, text):            # noqa: N802 (Qt naming)
+        """Remember the normal hint so the region warning can win and revert."""
+        self._base_tooltip = text
+        super().setToolTip(text)
+
+    def unremovable_tip_at(self, x: float) -> str:
+        """Tooltip text for the hatched span under the cursor ('' if none)."""
+        if self._model is None or not self._unremovable:
+            return ""
+        frame = self._frame_at_x(x)
+        for a, b in self._unremovable:
+            if a <= frame < b:
+                return ("This region is too short for the keyframe grid — the "
+                        "fast (keyframe) cut cannot remove it. Use the "
+                        "Precision cut to cut it out.")
+        return ""
 
     def set_peaks(self, wf: Waveform) -> None:
         """Waveform arrived/grew: keep the user's zoom & pan (owner report
@@ -231,8 +283,8 @@ class WaveformWidget(QWidget):
         frame = max(0, min(frame, self._model.duration_frames - 1))
         ordered = sorted(self._markers)
         i = self._drag_marker
-        lo = int(round(ordered[i - 1] * float(self._model.fps))) + 1 if i > 0 else 0
-        hi = (int(round(ordered[i + 1] * float(self._model.fps))) - 1
+        lo = int(round(ordered[i - 1] * float(self._model.fps))) if i > 0 else 0
+        hi = (int(round(ordered[i + 1] * float(self._model.fps)))
               if i + 1 < len(ordered) else self._model.duration_frames - 1)
         frame = max(lo, min(frame, hi))
         self._markers[self._drag_marker] = self._model.frame_to_seconds(frame)
@@ -247,6 +299,12 @@ class WaveformWidget(QWidget):
         return max(0, min(f, self._model.duration_frames - 1))
     def mousePressEvent(self, ev):
         if self._wf is None:
+            return
+        rect = self.badge_rect()
+        if (ev.button() == Qt.LeftButton and rect is not None
+                and rect.contains(ev.position().toPoint())):
+            self.timecode_clicked.emit(self._playhead_sec)
+            self.start_badge_anim()
             return
         if ev.button() == Qt.MiddleButton:
             # middle-drag pans the zoomed view from anywhere (owner 2026-11-30)
@@ -263,15 +321,20 @@ class WaveformWidget(QWidget):
             return
         x = float(ev.position().x())
         y = float(ev.position().y())
-        # badges above/below each marker: ✕ deletes it, ≡ drags it
-        if y <= 38:
-            for i, mx in enumerate(self._marker_xs):
-                if abs(x - mx) <= 10:
-                    if y <= 20:
-                        self.marker_close_requested.emit(i)
-                    else:
-                        self._drag_marker = i
-                    return
+        # marker badges live at the BOTTOM of the marker line and only the
+        # DRAWN badges react: an exact 16 px hit box, so a click meant to place
+        # the playhead next to a marker can never delete it (owner 2026-12-03:
+        # a deletion turned a whole marker group red)
+        hgt = self.height()
+        for i, mx in enumerate(self._marker_xs):
+            if abs(x - mx) > 8:
+                continue
+            if hgt - 36 <= y <= hgt - 20:
+                self.marker_close_requested.emit(i)             # ✕ deletes it
+                return
+            if hgt - 18 <= y <= hgt - 2:
+                self._drag_marker = i                           # ≡ drags it
+                return
         self._press_x = x
         self._dragged = False
         px = self.time_to_x(self._playhead_sec)
@@ -285,9 +348,76 @@ class WaveformWidget(QWidget):
             self._pan_origin_x = x
             self._pan_origin_view = self._view
 
+    def badge_rect(self) -> QRect | None:
+        """The time badge, drawn ABOVE the playhead head (owner: v1 look, v2
+        position). Shown while the cursor is near the playhead or while the
+        click animation runs."""
+        if self._model is None:
+            return None
+        w = max(1, self.width())
+        px = self.time_to_x(self._playhead_sec)
+        anim = self._badge_anim is not None
+        hover = (0 <= px <= w - 1 and self._hover_x is not None
+                 and abs(self._hover_x - px) <= 24
+                 and not self._badge_suppress)
+        if not (hover or anim):
+            return None
+        from PySide6.QtGui import QFontMetrics
+        from ..timecode import format_timecode
+        fm = QFontMetrics(self.font())
+        grow = 0.0 if self._badge_anim is None else self._badge_anim
+        scale = 1.0 + 0.45 * grow
+        tw = int((fm.horizontalAdvance(format_timecode(self._playhead_sec)) + 12) * scale)
+        th = int((fm.height() + 4) * scale)
+        bx = int(min(max(px - tw / 2, 2), w - tw - 2))
+        by = 0                                # very top of the timeline
+        return QRect(bx, by, tw, th)
+
+    def _anim_step(self):
+        if self._badge_anim is None:
+            self._anim_timer.stop()
+            return
+        self._badge_anim += 0.06
+        if self._badge_anim >= 1.0:
+            self._badge_anim = None
+            self._anim_timer.stop()
+        self.update()
+
+    def start_badge_anim(self):
+        """The v1 grow-and-fade animation, with no re-show until the cursor
+        leaves and returns (owner 2026-12-01)."""
+        self._badge_anim = 0.0
+        self._badge_suppress = True
+        self._anim_timer.start()
+        self.update()
+
+    def near_playhead(self) -> bool:
+        """True when the cursor is within 24 px of the playhead line."""
+        if self._model is None or self._hover_x is None:
+            return False
+        px = self.time_to_x(self._playhead_sec)
+        return abs(self._hover_x - px) <= 24
+
+    def leaveEvent(self, ev):
+        self._hover_x = None
+        self._badge_suppress = False        # leaving re-arms the badge
+        self.update()
+        super().leaveEvent(ev)
+
     def mouseMoveEvent(self, ev):
         if self._wf is None or self._model is None:
             return
+        tip = self.unremovable_tip_at(float(ev.position().x()))
+        if tip:
+            # the region warning BEATS the generic hint (owner 2026-12-03)
+            if self.toolTip() != tip:
+                super().setToolTip(tip)
+            from PySide6.QtWidgets import QToolTip
+            QToolTip.showText(ev.globalPosition().toPoint(), tip, self)
+        elif self.toolTip() != self._base_tooltip:
+            super().setToolTip(self._base_tooltip)
+        self._hover_x = float(ev.position().x())
+        self.update()
         x = float(ev.position().x())
         if self._press_x is not None and abs(x - self._press_x) >= 3:
             self._dragged = True          # this gesture is a drag, not a click
@@ -374,73 +504,132 @@ class WaveformWidget(QWidget):
                 continue
             x0, x1 = self.time_to_x(max(t0, s)), self.time_to_x(min(t1, e))
             lane = TRACK_COLORS[r.track]
-            p.fillRect(QRect(int(x0), 0, max(1, int(x1 - x0)), h),
+            p.fillRect(QRect(int(x0), self.BADGE_STRIP,
+                             max(1, int(x1 - x0)), h - self.BADGE_STRIP),
                        LANE_QCOLORS[lane])
-        # 2) waveform: filled envelope from the SIGNED extremes, so it draws
-        # above AND below the midline and stays continuous at strong zoom
-        # (owner 2026-11-29: "line breaks … show peaks above and below")
-        h_mid = h / 2
-        amp = h / 2 * 0.88
-        peaks = self._wf.peaks
+        # 2) waveform: ONE LANE PER AUDIO TRACK (up to six), each a filled
+        # envelope from the SIGNED extremes, so it draws above AND below its
+        # own midline and stays continuous at strong zoom (owner 2026-12-11:
+        # "forms for up to 6 track simultaneously"; before that a 4-track OBS
+        # replay showed a single blue band from track 0 alone)
+        content = max(1, h - self.BADGE_STRIP)   # peaks render below the strip
+        lanes_src = list(self._wf.tracks)
+        if not lanes_src:
+            # v1/v2 caches and synthetic waveforms carry no per-track data:
+            # one lane from the compat fields (v1 stores magnitudes only)
+            lanes_src = [TrackWave("", self._wf.peaks, self._wf.mins,
+                                   self._wf.maxs)]
+        lanes = min(len(lanes_src), 6)
+        lane_h = content / lanes if lanes else content
         pps = self._wf.peaks_per_sec
-        n = len(peaks)
-        if n:
-            tops: list[tuple[float, float]] = []
-            bots: list[tuple[float, float]] = []
-            mins = self._wf.mins
-            maxs = self._wf.maxs
+        font = p.font()
+        font.setPixelSize(9)
+        p.setFont(font)
+        for li in range(lanes):
+            tw = lanes_src[li]
+            n = len(tw.peaks)
+            if not n:
+                continue
+            top = self.BADGE_STRIP + li * lane_h
+            h_mid = top + lane_h / 2
+            amp = lane_h / 2 * 0.88
             raw: list[tuple[int, int, int]] = []
             peak_abs = 0
             for x in range(w):
                 t0 = self.x_to_time(x)            # SOURCE seconds
                 t1 = self.x_to_time(x + 1)
                 i0, i1 = column_indices(t0, t1, pps, n)
-                if maxs is not None and mins is not None:
-                    hi = max(maxs[i0:i1])
-                    lo = min(mins[i0:i1])
+                if tw.mins is not None and tw.maxs is not None:
+                    hi = max(tw.maxs[i0:i1])
+                    lo = min(tw.mins[i0:i1])
                 else:                             # v1 cache: mirror magnitudes
-                    hi = max(peaks[i0:i1])
+                    hi = max(tw.peaks[i0:i1])
                     lo = -hi
                 raw.append((x, hi, lo))
                 peak_abs = max(peak_abs, abs(hi), abs(lo))
             gain = normalise_gain(peak_abs)
+            tops: list[tuple[float, float]] = []
+            bots: list[tuple[float, float]] = []
             for x, hi, lo in raw:
                 tops.append((x, h_mid - (hi * gain) / 32768.0 * amp))
                 bots.append((x, h_mid - (lo * gain) / 32768.0 * amp))
-            if tops:
-                path = QPainterPath()
-                path.moveTo(tops[0][0], tops[0][1])
-                for x, y in tops[1:]:
-                    path.lineTo(x, y)
-                for x, y in reversed(bots):
-                    path.lineTo(x, y)
-                path.closeSubpath()
-                grad = QLinearGradient(0.0, 0.0, 0.0, float(h))
-                grad.setColorAt(0.0, WAVE_TOP)
-                grad.setColorAt(1.0, WAVE_BOT)
-                p.setPen(PEN_CENTER)
-                p.fillPath(path, QBrush(grad))
-                p.setPen(PEN_CENTER)
-                p.drawLine(0, int(h_mid), w, int(h_mid))
+            path = QPainterPath()
+            path.moveTo(tops[0][0], tops[0][1])
+            for x, y in tops[1:]:
+                path.lineTo(x, y)
+            for x, y in reversed(bots):
+                path.lineTo(x, y)
+            path.closeSubpath()
+            top_c, bot_c = WAVE_PALETTE[li % len(WAVE_PALETTE)]
+            grad = QLinearGradient(0.0, top, 0.0, top + lane_h)
+            grad.setColorAt(0.0, top_c)
+            grad.setColorAt(1.0, bot_c)
+            if lanes > 1:
+                p.setPen(PEN_LANE_SEP)
+                p.drawLine(0, int(top), w, int(top))
+            p.setPen(PEN_CENTER)
+            p.fillPath(path, QBrush(grad))
+            p.setPen(PEN_CENTER)
+            p.drawLine(0, int(h_mid), w, int(h_mid))
+            if tw.name:
+                p.setPen(PEN_TEXT)
+                p.drawText(QRect(4, int(top) + 1, 140, max(8, int(lane_h) - 2)),
+                           Qt.AlignLeft | Qt.AlignVCenter, tw.name)
+        # 1c) removals the fast cut cannot remove: SUBTLE diagonal hatch
+        # (drawn AFTER the waveform so it shows over the peaks too),
+        # clipped to that span only — same red family as the lane, thin and
+        # transparent (owner 2026-12-03: the first version was far too bright
+        # and spilled over the neighbouring regions)
+        if self._unremovable:
+            fps_now = float(self._model.fps)
+            for a, b in self._unremovable:
+                # a marker move can leave a stale span behind: only the frames
+                # that are STILL removed may be hatched (owner 2026-12-03:
+                # half of a removed region was painted red)
+                live = [f for f in range(a, b)
+                        if self._model.is_deleted(f)]
+                if not live:
+                    continue
+                a, b = live[0], live[-1] + 1
+                x0 = int(self.time_to_x(max(a / fps_now, s)))
+                x1 = int(self.time_to_x(min(b / fps_now, e)))
+                if x1 - x0 < 2:
+                    continue
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p.setClipRect(QRect(x0, self.BADGE_STRIP, x1 - x0,
+                                    h - self.BADGE_STRIP))
+                # stripes as thick as the video-background shading: a 4 px line
+                # with a 4 px gap, drawn in the region's own darkened red
+                p.setPen(QPen(QColor(0, 0, 0, 70), 4))
+                span = h - self.BADGE_STRIP
+                step = 9
+                x = x0 - span
+                while x <= x1 + span:
+                    p.drawLine(x, h, x + span, self.BADGE_STRIP)
+                    x += step
+                p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                p.restore()
         # 2b) markers: amber line + a small ✕ delete badge ON TOP (owner
         # 2026-11-29: "delete button on top instead of letter")
         if self._markers:
             self._marker_xs = [self.time_to_x(t) for t in sorted(self._markers)]
             for x in self._marker_xs:
                 p.setPen(PEN_MARKER)
-                p.drawLine(int(x), 0, int(x), h)
+                p.drawLine(int(x), self.BADGE_STRIP, int(x), h)
                 bx = int(x) - 8
+                arrow_y = h - 36                 # ✕ badge
+                grip_y = h - 18                  # ≡ drag grip under it
                 p.setPen(Qt.NoPen)
                 p.setBrush(BRUSH_MARKER_BADGE)
-                p.drawRoundedRect(QRect(bx, 2, 16, 16), 3, 3)
+                p.drawRoundedRect(QRect(bx, arrow_y, 16, 16), 3, 3)
                 p.setPen(PEN_MARKER_BADGE_TEXT)
-                p.drawText(QRect(bx, 2, 16, 16), Qt.AlignCenter, "\u2715")
-                # drag grip right below the ✕ (owner 2026-11-29)
+                p.drawText(QRect(bx, arrow_y, 16, 16), Qt.AlignCenter, "\u2715")
                 p.setPen(Qt.NoPen)
                 p.setBrush(BRUSH_MARKER_BADGE)
-                p.drawRoundedRect(QRect(bx, 20, 16, 14), 3, 3)
+                p.drawRoundedRect(QRect(bx, grip_y, 16, 14), 3, 3)
                 p.setPen(PEN_MARKER_BADGE_TEXT)
-                p.drawText(QRect(bx, 20, 16, 14), Qt.AlignCenter, "\u2261")
+                p.drawText(QRect(bx, grip_y, 16, 14), Qt.AlignCenter, "\u2261")
         else:
             self._marker_xs = []
         # 2c) keyframe-cut preview: pink triangles at the bottom edge
@@ -453,13 +642,28 @@ class WaveformWidget(QWidget):
             p.drawPolygon(QPolygon([QPoint(int(cx) - 5, h - 1),
                                     QPoint(int(cx) + 5, h - 1),
                                     QPoint(int(cx), h - 9)]))
+        # 2d) time is shown by the popup ABOVE the timeline (MainWindow)
+        # 2d) time badge ABOVE the playhead head (v1 look, v2 position)
+        rect = self.badge_rect()
+        self._badge_rect = rect
+        if rect is not None:
+            from ..timecode import format_timecode
+            grow = 0.0 if self._badge_anim is None else self._badge_anim
+            alpha = max(0, int(255 * (1.0 - grow)))
+            p.setOpacity(max(0.0, 1.0 - grow))
+            p.setPen(QPen(QColor(20, 20, 20, alpha), 1))
+            p.setBrush(QBrush(QColor(35, 35, 38, alpha)))
+            p.drawRoundedRect(rect, 4, 4)
+            p.setPen(QPen(QColor(240, 240, 240, alpha)))
+            p.drawText(rect, Qt.AlignCenter, format_timecode(self._playhead_sec))
+            p.setOpacity(1.0)
         # 3) playhead: 2 px line with a head matching the track under it
         px = self.time_to_x(self._playhead_sec)
         if 0 <= px <= w - 1:
             ph_color = self._playhead_color_now()
             p.setPen(PEN_HEAD)
-            p.drawLine(int(px), 0, int(px), h)
+            p.drawLine(int(px), self.HEAD_Y, int(px), h)
             p.setPen(Qt.NoPen)
             p.setBrush(BRUSH_HEAD)
-            p.drawEllipse(int(px) - 4, 0, 8, 8)
+            p.drawEllipse(int(px) - 4, self.HEAD_Y - 4, 8, 8)
         p.end()
