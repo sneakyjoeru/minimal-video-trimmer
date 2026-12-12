@@ -289,3 +289,30 @@ def test_preview_bytes_stride_is_exact(qtbot, model):
     img = win.preview.image()
     for y in (0, 1, 123, h - 1):
         assert img.pixelColor(w - 1, y).red() == y % 256, f"row {y} sheared"
+
+
+def test_title_shows_version(qtbot):
+    """The window title carries the running version so "which copy am I on"
+    is answerable without trusting the updater (owner 2026-12-12)."""
+    from app.ui.mainwindow import MainWindow
+    from app.version import VERSION
+    win = MainWindow()
+    qtbot.addWidget(win)
+    assert VERSION in win.windowTitle()
+
+
+def test_equal_version_update_is_skipped(qtbot, monkeypatch):
+    """Clicking the update button when the pending release IS the running
+    version must not queue a swap: that loop cost several update cycles
+    (owner 2026-12-12)."""
+    from app import update
+    from app.ui.mainwindow import MainWindow
+    from app.version import VERSION
+    win = MainWindow()
+    qtbot.addWidget(win)
+    calls = []
+    monkeypatch.setattr(update, "queue_update", lambda url: calls.append(url))
+    win._pending_update = {"tag": f"v{VERSION}", "url": "http://x"}
+    win._on_install_clicked()
+    assert calls == []
+    assert "up to date" in win.preview.message()
