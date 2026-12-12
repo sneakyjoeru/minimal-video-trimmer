@@ -2,6 +2,23 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.79 — 2026-12-12
+
+### Fixed
+- **Fullscreen playback repaint cost**: the timeline's lanes, waveform and
+  labels are now rendered into a cached layer that only rebuilds on resize,
+  zoom, new audio or region/marker edits; playback repaints blit it and draw
+  just the playhead, badge and edge fade. The per-column Python loop used to
+  run 60 times a second on the GUI thread.
+- **The update button could offer the running version**: clicking it now
+  re-checks and, when the "new" release equals the running one, says so and
+  skips the swap instead of looping. The tooltip names the running version.
+
+### Added
+- `--version` prints the build number without opening a window; the
+  self-update scripts log it after the swap, so a stale copy is provable from
+  `%TEMP%\mvt-update.log` (Windows) or `~/mvt-update.log` (macOS/Linux).
+
 ## v1.0.78 — 2026-12-12
 
 ### Fixed
