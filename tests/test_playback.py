@@ -325,3 +325,25 @@ def test_retarget_height_respawns_pipe_at_new_geometry(qapp):
         time.sleep(0.002)
     eng.stop()
     assert seen and seen == sorted(seen)
+
+
+def test_retarget_while_stopped_keeps_width_consistent(qapp):
+    """A resize while STOPPED used to leave the engine holding (new height,
+    old width); the next play() then spawned a pipe ffmpeg filled at one
+    width and the reader sliced at another — grey streak bands (owner
+    2026-12-12: playback broken in the smaller window)."""
+    from app.model import TrimModel
+    from app.playback import PlaybackEngine
+    from app.probe import probe
+
+    info = probe(FIXTURE)
+    model = TrimModel(info.fps, info.duration_frames, [])
+    eng = PlaybackEngine(FIXTURE, model, present_interval_ms=1, height=480,
+                         aspect=info.width / max(1, info.height))
+    eng.retarget_height(720)
+    assert eng._width == max(2, round(720 * (info.width / info.height) / 2) * 2)
+    eng.play(0)
+    qapp.processEvents()
+    assert eng._pipe._width == eng._width
+    assert eng._pipe._size == eng._width * eng._height * 3
+    eng.stop()
