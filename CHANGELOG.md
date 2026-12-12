@@ -2,6 +2,17 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.80 — 2026-12-12
+
+### Fixed
+- **macOS called the app "damaged and can't be opened"**: the bundle's
+  Info.plist is rewritten after PyInstaller embeds its ad-hoc signature
+  (display name, real version), which invalidates the seal
+  (`codesign --verify --deep --strict` → "invalid Info.plist"). The build
+  now re-signs the whole bundle ad-hoc after the plist postproc, and the
+  macOS self-update re-signs after swapping Contents. First launch from a
+  browser download still needs right-click → Open once (no notarisation).
+
 ## v1.0.79 — 2026-12-12
 
 ### Fixed
