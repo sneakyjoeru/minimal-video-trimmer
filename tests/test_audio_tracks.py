@@ -262,3 +262,19 @@ def test_dialog_lists_track_names(qtbot, four):
     assert dlg.values()["audio_merge"] is True
     dlg.track_boxes[1].setChecked(False)
     assert dlg.values()["audio_tracks"] == [0, 2, 3]
+
+def test_full_scale_sample_survives_extraction(four, monkeypatch):
+    """abs(-32768) == 32768 overflows array 'h': one full-scale negative
+    sample used to kill the decode worker and freeze the waveform mid-stream
+    (owner report 2026-12-12, real 4-track OBS replay on macOS)."""
+    def fake_track(ffmpeg, src, idx, mins, maxs, lock, done):
+        with lock:
+            mins.extend([-32768] * 3)
+            maxs.extend([0] * 3)
+        done.set()
+
+    monkeypatch.setattr(waveform, "_read_track", fake_track)
+    wf = waveform.extract_peaks(four)
+    assert wf.tracks and wf.tracks[0].peaks[0] == 32767
+    assert wf.mins[0] == -32768
+    assert len(wf.tracks) == 4
