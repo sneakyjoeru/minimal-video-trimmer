@@ -199,6 +199,17 @@ class MainWindow(QWidget):
         self.gpu_selector.currentIndexChanged.connect(self._save_encoder)
         self.gpu_selector.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToContents)
+        # `activated` is the USER-only signal: a programmatic refill must not
+        # mark the choice explicit (owner 2026-12-12: an old auto-saved
+        # "libx264" pinned macOS to the CPU forever)
+        self.gpu_selector.activated.connect(self._on_gpu_activated)
+        # the update check runs from the moment the window is up, video or
+        # not (owner 2026-12-12: the check waited for the first video)
+        self._update_started = False
+        self._upd_delay = QTimer(self)
+        self._upd_delay.setSingleShot(True)
+        self._upd_delay.timeout.connect(self._maybe_start_update_check)
+        self._upd_delay.start(3000)
 
         # bar sits ON TOP of the timeline, next to the markers it acts on
         self._set_transport(False)
@@ -350,7 +361,12 @@ class MainWindow(QWidget):
         # encoder is present — and only then the label the combo showed while
         # the probes ran ("CPU (libx264)" matched and stuck).
         idx = -1
-        if want:
+        explicit = str(_settings().value("encoder/explicit") or "") in ("1",
+                                                                        "true")
+        # an old auto-saved "libx264" (the placeholder refill of pre-1.0.73
+        # builds) must not pin a GPU machine to the CPU: only an EXPLICIT
+        # user pick, or a GPU key, outranks the GPU-first default
+        if want and (explicit or want != "libx264"):
             for i in range(self.gpu_selector.count()):
                 data = self.gpu_selector.itemData(i)
                 if data is not None and getattr(data, "key", "") == want:
@@ -678,6 +694,14 @@ class MainWindow(QWidget):
             opt = self.gpu_selector.currentData()
             if opt is not None:                 # remembered across restarts
                 _settings().setValue("encoder/key", opt.key)
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _on_gpu_activated(self, _index: int):
+        """The USER touched the selector: the pick counts as explicit and
+        survives restarts even when it is the CPU fallback."""
+        try:
+            _settings().setValue("encoder/explicit", 1)
         except (AttributeError, RuntimeError):
             pass
 
@@ -1608,7 +1632,10 @@ class MainWindow(QWidget):
 
     def _update_poll(self):
         if not self.isVisible():
-            return                      # window is going away
+            # window not up yet (or going away): retry once the UI shows, so
+            # the check runs without a loaded video (owner 2026-12-12)
+            self._upd_delay.start(3000)
+            return
         timer = getattr(self, "_update_timer", None)
         if not self._update_checked:
             return
