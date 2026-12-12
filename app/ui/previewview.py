@@ -23,6 +23,7 @@ class PreviewView(QWidget):
 
     file_dropped = Signal(str)
     add_requested = Signal()
+    resized = Signal(int)          # widget height in px (pipe retarget)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -31,6 +32,7 @@ class PreviewView(QWidget):
         self.setAcceptDrops(True)
         self._image: QImage | None = None
         self._message = ""
+        self._bg: QPixmap | None = None     # cached stripe backdrop
         self.btn_add = QPushButton("Add file…", self)
         self.btn_add.setObjectName("btn_add_file")
         self.btn_add.setCursor(Qt.PointingHandCursor)
@@ -65,6 +67,8 @@ class PreviewView(QWidget):
     # --- geometry --------------------------------------------------------------
     def resizeEvent(self, ev):
         self._place_button()
+        self._bg = None                  # stripes depend on the widget size
+        self.resized.emit(self.height())
         super().resizeEvent(ev)
 
     def _place_button(self):
@@ -81,12 +85,18 @@ class PreviewView(QWidget):
     def paintEvent(self, ev):
         p = QPainter(self)
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, C_BG)
-        # 45-degree stripes, 3 px on / 3 px off, clipped to the widget
-        p.setPen(QPen(C_STRIPE, STRIPE_W))
-        step = STRIPE_W + STRIPE_GAP
-        for x in range(-h, w + h, step * 2):
-            p.drawLine(x, h, x + h, 0)
+        # 45-degree stripes, 3 px on / 3 px off, cached per size: painting
+        # ~600 lines per frame on the GUI thread added up during playback
+        if self._bg is None or self._bg.size() != self.size():
+            self._bg = QPixmap(self.size())
+            self._bg.fill(C_BG)
+            bp = QPainter(self._bg)
+            bp.setPen(QPen(C_STRIPE, STRIPE_W))
+            step = STRIPE_W + STRIPE_GAP
+            for x in range(-h, w + h, step * 2):
+                bp.drawLine(x, h, x + h, 0)
+            bp.end()
+        p.drawPixmap(0, 0, self._bg)
         if self._image is not None:
             scaled = self._image.scaled(self.size(), Qt.KeepAspectRatio,
                                         Qt.SmoothTransformation)
