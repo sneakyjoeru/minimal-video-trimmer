@@ -130,17 +130,25 @@ rem exit, swaps the files and starts the new build.
 set "APP={app}"
 set "EXE={exe}"
 set "PKG=%APP%\\update.pkg"
-powershell -NoProfile -Command "Invoke-WebRequest -Uri '{url}' -OutFile '%PKG%'" || exit /b 1
+set "LOG=%TEMP%\\mvt-update.log"
+echo == update run %DATE% %TIME% app=%APP% >>"%LOG%"
+powershell -NoProfile -Command "Invoke-WebRequest -Uri '{url}' -OutFile '%PKG%'" >>"%LOG%" 2>&1 || exit /b 1
 :wait
 tasklist /FI "IMAGENAME eq %EXE%" 2>nul | find /I "%EXE%" >nul
 if not errorlevel 1 ( timeout /t 1 >nul & goto wait )
 set "TMP=%TEMP%\\mvt-update"
 rmdir /s /q "%TMP%" 2>nul
 mkdir "%TMP%"
-tar -xf "%PKG%" -C "%TMP%"
-xcopy /E /Y /I "%TMP%\\minimal-video-trimmer\\*" "%APP%\\" >nul
+tar -xf "%PKG%" -C "%TMP%" >>"%LOG%" 2>&1
+echo == extracted %ERRORLEVEL% >>"%LOG%"
+rem robocopy (not xcopy): survives UNC destinations, long paths and locked
+rem files, and its exit codes say what happened (owner 2026-12-12: an update
+rem that "did nothing" left no trace)
+robocopy "%TMP%\\minimal-video-trimmer" "%APP%" /E /Y /NJH /NJS >>"%LOG%" 2>&1
+echo == copied %ERRORLEVEL% >>"%LOG%"
 del "%PKG%"
 start "" /D "%APP%" "%APP%\\%EXE%"
+echo == done %DATE% %TIME% >>"%LOG%"
 """
 
 
