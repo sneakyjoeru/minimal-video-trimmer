@@ -324,3 +324,10 @@ def test_target_size_uses_kept_clip_duration(qtbot):
     want_mb = round((4447 + dlg.spin_a.value() * dlg._n_out())
                     * kept / 8000.0, 1)
     assert abs(dlg.spin_t.value() - want_mb) <= 0.2
+
+
+def test_version_flag_answers_without_a_window(capsys):
+    from app.main import main
+    from app.version import VERSION
+    assert main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == VERSION
