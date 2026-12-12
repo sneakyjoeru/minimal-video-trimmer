@@ -10,6 +10,7 @@ reaped, the playhead jumps to the next kept segment and a new process spawns
 from __future__ import annotations
 
 import os
+import sys
 
 import subprocess
 
@@ -26,6 +27,24 @@ from .probe import _resolve
 
 FRAME_BUF = 64            # reader runs ahead of the presenter (bounded)
 
+_HW_CACHE: dict[str, bool] = {}
+
+
+def _hwaccel_ok(kind: str, ff: str, src: str) -> bool:
+    """One-off probe: can THIS build decode through <kind>? Cached per kind:
+    a GPU decode takes 1440p60 HEVC off the CPU (owner 2026-12-12: fullscreen
+    playback crawled on an RTX 3050 machine)."""
+    if kind in _HW_CACHE:
+        return _HW_CACHE[kind]
+    try:
+        p = subproc.run([ff, "-v", "error", "-hwaccel", kind, "-ss", "1",
+                         "-i", src, "-frames:v", "1", "-f", "null", "-"],
+                        capture_output=True, timeout=15)
+        _HW_CACHE[kind] = p.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        _HW_CACHE[kind] = False
+    return _HW_CACHE[kind]
+
 
 class _SegmentPipe(QObject):
     """One ffmpeg child streaming rawvideo frames of one kept segment."""
@@ -39,6 +58,7 @@ class _SegmentPipe(QObject):
         self.start_frame, self.end_frame = start_frame, end_frame
         self._fps = fps
         self._height = height
+        self._width = width
         self._size = width * height * 3      # rgb24 frame size (known geometry)
         self._lock = threading.Lock()
         self.buffer: deque = deque(maxlen=FRAME_BUF)
@@ -52,14 +72,22 @@ class _SegmentPipe(QObject):
         ff = _resolve("ffmpeg")
         t0 = float(self.start_frame) / float(self._fps)
         t1 = float(self.end_frame) / float(self._fps)
+        hw: list[str] = []
+        kind = {"win32": "d3d11va", "darwin": "videotoolbox"}.get(
+            sys.platform)
+        if kind and _hwaccel_ok(kind, ff, self._src):
+            hw = ["-hwaccel", kind]
         self._proc = subproc.popen(
             # PLAN §2 input-side seek: -ss/-to BEFORE -i (review #9: output-
             # side -ss decodes from file start on every deep seek/respawn;
             # preview.py documents output-side -ss failing frame-exactness)
-            [ff, "-nostdin", "-v", "error",
-             "-ss", f"{t0:.9f}", "-to", f"{t1:.9f}", "-i", self._src,
+            [ff, "-nostdin", "-v", "error"] + hw +
+            ["-ss", f"{t0:.9f}", "-to", f"{t1:.9f}", "-i", self._src,
              "-map", "0:v", "-an",
-             "-vf", f"scale=-2:{self._height}",
+             # explicit W:H (not -2:H): the reader slices exactly W*H*3 bytes,
+             # so any ffmpeg rounding difference shows up as drift instead of
+             # sheared rows (owner 2026-12-12)
+             "-vf", f"scale={self._width}:{self._height}",
              "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
@@ -203,6 +231,10 @@ class PlaybackEngine(QObject):
     def _spawn(self, start_frame: int, end_frame: int):
         self._kill_pipe()
         self._next_pipe = None
+        # single chokepoint for every pipe geometry (play, seek, segment
+        # advance, retarget): width always matches the height ffmpeg scales to
+        if self.aspect:
+            self._width = max(2, round(self._height * self.aspect / 2) * 2)
         self._pipe = _SegmentPipe(self._src, start_frame, end_frame, self._fps,
                                   self._height, self._width, parent=self)
         # NOTE: no finished->advance connection. Decode EOF is not playback
@@ -238,9 +270,15 @@ class PlaybackEngine(QObject):
         if self.PREBUFFER_ON and limit - self._current <= self.PREBUFFER_FRAMES:
             self._prefetch_next()
         self._presented += 1
+        self.last_frame_bytes = data
+        self._current = frame + 1
+        self.playhead.emit(frame)
         # catch-up pacing: if the GUI stalls, present the frames that were due
         # instead of one-per-tick (owner 2026-11-29: "2-3 frames in several
-        # seconds" while the window was busy)
+        # seconds" while the window was busy). The extra frames are emitted
+        # AFTER the main one with their own variable: reusing `frame` here
+        # dropped the main frame and duplicated the last extra (owner
+        # 2026-12-12: test_no_frames_dropped gaps at 2,4,9)
         due = int((time.monotonic() - self._t0) * float(self._fps))
         extra = min(5, due - self._presented)
         for _ in range(max(0, extra)):
@@ -250,13 +288,9 @@ class PlaybackEngine(QObject):
                     break
                 f2, d2 = buf.popleft()
             self._presented += 1
-            frame, data = f2, d2
-            self.last_frame_bytes = data
-            self._current = frame + 1
-            self.playhead.emit(frame)
-        self.last_frame_bytes = data
-        self._current = frame + 1
-        self.playhead.emit(frame)
+            self.last_frame_bytes = d2
+            self._current = f2 + 1
+            self.playhead.emit(f2)
 
     PREBUFFER_FRAMES = 30       # start decoding the next segment this early
     PREBUFFER_ON = os.environ.get("MVT_PREBUF", "1") != "0"
@@ -370,10 +404,14 @@ class PlaybackEngine(QObject):
         if height == self._height:
             return
         self._height = height
-        if self.state != "playing" or self._pipe is None:
-            return
+        # width follows height FIRST: a resize while STOPPED used to leave the
+        # engine holding (new height, old width), and the next play() spawned
+        # a pipe ffmpeg filled at one width and the reader sliced at another —
+        # the grey streak bands (owner 2026-12-12, smaller-window playback)
         if self.aspect:
             self._width = max(2, round(height * self.aspect / 2) * 2)
+        if self.state != "playing" or self._pipe is None:
+            return
         self._spawn(self._current, self._ranges[self._idx][1])
 
     # --- introspection for tests -----------------------------------------------
