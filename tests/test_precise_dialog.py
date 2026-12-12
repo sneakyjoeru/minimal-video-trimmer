@@ -304,3 +304,23 @@ def test_encoder_choice_is_remembered(qtbot, info):
                              GpuOption("nvenc", "h264_nvenc — GPU", None)])
     assert again.selected_encoder()[0] == "nvenc", "the choice was not restored"
     _settings().remove("encoder/key")
+
+
+def test_target_size_uses_kept_clip_duration(qtbot):
+    """The target-size maths must use the KEPT clip length, not the whole
+    source (owner 2026-12-12: trimmed clip, target 217.2 MB derived a bitrate
+    for the full 360 s and the output came out half the size)."""
+    from app.probe import probe
+    from app.ui.precise_dialog import PreciseCutDialog
+
+    info = probe(FIXTURE)
+    kept = 174.233
+    dlg = PreciseCutDialog(info, kept_sec=kept)
+    dlg.spin_t.setValue(217.2)
+    audio = dlg.spin_a.value()
+    want_v = max(50, round((217.2 * 8000.0 - audio * dlg._n_out()) / kept))
+    assert abs(dlg.spin_v.value() - want_v) <= 2
+    dlg.spin_v.setValue(4447)
+    want_mb = round((4447 + dlg.spin_a.value() * dlg._n_out())
+                    * kept / 8000.0, 1)
+    assert abs(dlg.spin_t.value() - want_mb) <= 0.2
