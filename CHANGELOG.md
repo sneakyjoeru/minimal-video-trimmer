@@ -2,6 +2,32 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.78 — 2026-12-12
+
+### Fixed
+- **Playback in a smaller window showed grey streak bands**: a resize while
+  stopped left the engine holding the new height with the old width, so the
+  next play spawned a pipe ffmpeg filled at one width and the reader sliced
+  at another. Width now follows height in `retarget_height` AND in `_spawn`
+  (the single chokepoint for every pipe), and the pipe scales to an explicit
+  `W:H` so any rounding difference shows up as drift, not sheared rows.
+- **Catch-up pacing dropped a frame and duplicated another**: the extra
+  frames presented after a GUI stall reused the main frame variable, so the
+  main frame was never emitted and the last extra was emitted twice.
+- **The target-size maths used the whole source duration**: on a trimmed
+  clip the derived bitrate was sized for the full file and the output came
+  out around half the target (owner: "Target size failed. Video is 40mb").
+  The dialog now derives from the kept clip length.
+
+### Added
+- **GPU decode for playback**: `d3d11va` on Windows, `videotoolbox` on macOS,
+  probed once per run with a plain-software fallback — 1440p60 HEVC no longer
+  decodes on the CPU during playback.
+- The preview scales each frame ONCE (per frame, per size) instead of once
+  per paint; the stripe backdrop stays cached.
+- **Edge fade when zoomed in**: the waveform melts into the backdrop over
+  20 px at the view edges, except at the video's own start/end.
+
 ## v1.0.77 — 2026-12-12
 
 ### Changed
