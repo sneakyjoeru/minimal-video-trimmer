@@ -86,6 +86,10 @@ _SCRIPT_POSIX = """#!/bin/sh
 # swaps the files and starts the new build. The app keeps running until the
 # user closes it (owner 2026-12-01).
 set -e
+# a log next to the home dir: a silent failure once looked like "closed and
+# did nothing" (owner 2026-12-12)
+exec >>"$HOME/mvt-update.log" 2>&1
+echo "== update run $(date) app={app}"
 APP="{app}"
 EXE="{exe}"
 PKG="$APP/update.pkg"
@@ -93,7 +97,11 @@ curl -fL -o "$PKG" "{url}" || exit 1
 while pgrep -f "$EXE" >/dev/null 2>&1; do sleep 1; done
 TMP=$(mktemp -d)
 cd "$TMP"
-tar xzf "$PKG" 2>/dev/null || unzip -q "$PKG"
+if [ "$(uname)" = "Darwin" ]; then
+  ditto -x -k "$PKG" "$TMP"        # BSD tar cannot read zip; ditto always can
+else
+  tar xzf "$PKG" 2>/dev/null || unzip -q "$PKG"
+fi
 SRC=$(find . -maxdepth 3 -name minimal-video-trimmer -type d | head -1)
 [ -n "$SRC" ] || SRC=$(find . -maxdepth 2 -name 'minimal-video-trimmer.app' -type d | head -1)
 [ -n "$SRC" ] || {{ echo "update package has no payload" >&2; exit 1; }}
@@ -104,12 +112,16 @@ if [ "$(uname)" = "Darwin" ]; then
   CONT=$(dirname "$APP")
   rm -rf "$CONT"
   cp -r "$SRC/Contents" "$CONT"
+  BUNDLE=$(dirname "$CONT")
+  rm -f "$PKG"
+  open "$BUNDLE"            # LaunchServices launch: the Dock/SideBar sees it
 else
   rm -rf "$APP"/*
   cp -r "$SRC"/* "$APP"/
+  rm -f "$PKG"
+  ( cd "$APP" && nohup ./$EXE >/dev/null 2>&1 & )
 fi
-rm -f "$PKG"
-( cd "$APP" && nohup ./$EXE >/dev/null 2>&1 & )
+echo "== done $(date)"
 """
 
 _SCRIPT_WIN = """@echo off
