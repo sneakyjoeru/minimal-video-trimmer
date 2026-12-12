@@ -19,6 +19,11 @@ plutil -remove LSUIElement "$PL" 2>/dev/null || true
 plutil -remove LSBackgroundOnly "$PL" 2>/dev/null || true
 plutil -replace CFBundleShortVersionString -string "$VER" "$PL"
 plutil -replace CFBundleDisplayName -string "Minimal Video Trimmer" "$PL"
+# the plist edits above invalidate PyInstaller's embedded ad-hoc signature
+# ("invalid Info.plist" -> Gatekeeper: "the app is damaged", owner
+# 2026-12-12): re-sign the whole bundle ad-hoc AFTER the plist postproc
+codesign --force --deep --sign - --timestamp=none "vtmac/dist/minimal-video-trimmer.app" || true
+codesign --verify --deep --strict "vtmac/dist/minimal-video-trimmer.app" && echo CODESIGN_OK
 rm -f minimal-video-trimmer-macos.zip
 ditto -c -k --keepParent vtmac/dist/minimal-video-trimmer.app minimal-video-trimmer-macos.zip
 ls -la minimal-video-trimmer-macos.zip
