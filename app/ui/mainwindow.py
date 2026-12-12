@@ -1686,13 +1686,26 @@ class MainWindow(QWidget):
         self.btn_install.setText(f"Update to {info['tag']}")
         self.btn_install.setStyleSheet("color: #ffd23f;")   # yellow, not grey
         self.btn_install.setToolTip(
-            f"{info['tag']} is available — the app closes, downloads the new "
-            "build and replaces its own files")
+            f"{info['tag']} is available (you are on v{VERSION}) — the app "
+            "closes, downloads the new build and replaces its own files")
         self.btn_install.setEnabled(True)
 
     def _on_install_clicked(self):
         info = getattr(self, "_pending_update", None)
         if info:
+            # never re-run the swap when the "new" release is the one already
+            # running: that loop cost the owner several update cycles
+            # (owner 2026-12-12: "if version number is current it won't try
+            # to update the app")
+            from ..update import is_newer
+            if not is_newer(info.get("tag", "")):
+                self._pending_update = None
+                self.btn_install.setText("Install ffmpeg")
+                self.btn_install.setStyleSheet("")
+                self.preview.set_message(
+                    f"Already up to date: running v{VERSION}, "
+                    f"latest release is {info.get('tag')}")
+                return
             self._start_self_update(info)
         else:
             self._on_install_ffmpeg()
