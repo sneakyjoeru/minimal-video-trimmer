@@ -5,7 +5,7 @@ Production contract (PLAN §6): ffmpeg/ffprobe must be IN PATH. Missing tool
 `--selftest` verifies the packaged bundle (probe/waveform/UI importable) and
 exits 0 — used by the build scripts. `--checktools` prints where ffmpeg and
 ffprobe resolve, which dirs were searched, and writes that report next to the
-app (a windowed build has no console) — added after the first SneakyPC run
+app (a windowed build has no console) — added after a first run on Windows
 reported ffmpeg missing while it sits in PATH.
 """
 from __future__ import annotations
@@ -72,8 +72,19 @@ def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     from app.diag import install_excepthook
     install_excepthook()          # crash text -> video-trimmer-error.log
+    # `--version`: answer "which copy am I running" without opening a window;
+    # the self-update scripts log this after the swap (owner 2026-12-12: a
+    # download of v1.0.78 ran as v1.0.77 and nothing proved which was which)
+    if "--version" in argv:
+        from app.version import VERSION
+        text = VERSION + "\n"
+        if sys.stdout is not None:
+            sys.stdout.write(text)
+        else:
+            os.write(1, text.encode())
+        return 0
     # `--checktools`: console-friendly diagnostics, no GUI needed (2026-11-27:
-    # the SneakyPC double-click reported ffmpeg missing although it is in PATH)
+    # a Windows double-click reported ffmpeg missing although it is in PATH)
     if "--checktools" in argv:
         missing, report = _probe_tools()
         print(report)
@@ -85,6 +96,20 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    if "--register-openwith" in argv:
+        from .shell_integration import register_open_with
+        print("open-with registered" if register_open_with() else "open-with: n/a")
+        return 0
+
+    if "--startup-check" in argv:
+        from app.ui.mainwindow import MainWindow
+        w = MainWindow()
+        w.show()
+        app.processEvents()
+        w.close()
+        print("startup ok")
+        return 0
 
     if "--selftest" in argv:
         missing = []            # selftest is not a user session
@@ -164,6 +189,27 @@ def _open(path: str | None):
     win.start_gpu_detect()
     if path:                         # argv path (or file association) only
         win.load_path(path)
+    # macOS delivers "Open with" through a QFileOpenEvent, not argv. This is
+    # optional polish: a missing class or plugin must never stop the window
+    # from starting (owner report 2026-12-01: the mac build would not launch).
+    if sys.platform == "darwin":
+        try:
+            from PySide6.QtCore import QObject
+            from PySide6.QtGui import QFileOpenEvent
+
+            class _OpenHandler(QObject):
+                def event(self, ev):
+                    try:
+                        if isinstance(ev, QFileOpenEvent):
+                            win.load_path(ev.file())
+                            return True
+                    except Exception:              # noqa: BLE001
+                        pass
+                    return False
+            win._open_handler = _OpenHandler(app)
+            app.installEventFilter(win._open_handler)
+        except Exception:                          # noqa: BLE001
+            pass
     return win
 
 
