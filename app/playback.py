@@ -9,6 +9,8 @@ reaped, the playhead jumps to the next kept segment and a new process spawns
 """
 from __future__ import annotations
 
+import os
+
 import subprocess
 
 from . import subproc
@@ -104,9 +106,14 @@ class _SegmentPipe(QObject):
     def _reap(self):
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
+            # poll briefly instead of wait(2): this runs on the GUI thread on
+            # every seek-while-playing, and a 2 s wait froze the window
+            # ("stuck playback", tester 2026-11-30)
+            for _ in range(20):
+                if self._proc.poll() is not None:
+                    break
+                time.sleep(0.01)
+            else:
                 self._proc.kill()
         if self._proc and self._proc.stdout:
             try:
@@ -121,7 +128,7 @@ class _SegmentPipe(QObject):
         self._aborted.set()
         self._reap()
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3)
+            self._thread.join(timeout=0.5)
 
 
 class PlaybackEngine(QObject):
@@ -132,17 +139,28 @@ class PlaybackEngine(QObject):
 
     def __init__(self, src: str, model: TrimModel, fps=None, height: int = 480,
                  width: int = 854, present_interval_ms: int | None = None,
-                 parent=None, ranges: list[tuple[int, int]] | None = None):
+                 parent=None, ranges: list[tuple[int, int]] | None = None,
+                 keyframe_mode: bool = False, aspect: float | None = None):
         super().__init__(parent)
         self._src = src
         self._model = model
         self._fps = fps or model.fps
         self._height = height
         self._width = width
+        # aspect lets retarget_height() keep the QImage stride in sync with
+        # the pipe's scale=-2:H width (owner 2026-12-12: 1440p maximised
+        # playback crawled because the pipe stayed at 480p)
+        self.aspect = float(aspect) if aspect else None
+        if aspect:
+            self._width = max(2, round(height * float(aspect) / 2) * 2)
         self._present_ms = present_interval_ms   # None -> 1000/fps (real time)
         # ranges override lets the UI preview a KEYFRAME cut (segments start at
         # the keyframe before the cut) instead of the frame-accurate ones
         self._ranges = list(ranges) if ranges else model.kept_ranges()
+        self._keyframe_mode = keyframe_mode
+        # keyframe ranges legitimately start inside removed spans: the
+        # deleted-region skip below must not apply to them (owner 2026-12-03)
+        self._next_pipe = None          # warm buffer for the next segment
         self._idx = 0
         self._pipe: _SegmentPipe | None = None
         self._timer = QTimer(self)          # presenter: paced frame delivery
@@ -174,11 +192,17 @@ class PlaybackEngine(QObject):
             return
         self._idx = idx
         s, e = self._ranges[idx]
+        # seek the pipe to the REQUESTED frame, not to the segment start:
+        # spawning at the segment start made ffmpeg decode everything in
+        # between, so pressing play mid-file looked like it jumped to the
+        # beginning while the audio (QtMultimedia, seeked properly) was right
+        # (tester 2026-11-30)
         self._current = max(frame, s)
-        self._spawn(s, e)
+        self._spawn(self._current, e)
 
     def _spawn(self, start_frame: int, end_frame: int):
         self._kill_pipe()
+        self._next_pipe = None
         self._pipe = _SegmentPipe(self._src, start_frame, end_frame, self._fps,
                                   self._height, self._width, parent=self)
         # NOTE: no finished->advance connection. Decode EOF is not playback
@@ -210,6 +234,9 @@ class PlaybackEngine(QObject):
             return
         if frame is None:
             return
+        limit = self._ranges[self._idx][1] if 0 <= self._idx < len(self._ranges) else 0
+        if self.PREBUFFER_ON and limit - self._current <= self.PREBUFFER_FRAMES:
+            self._prefetch_next()
         self._presented += 1
         # catch-up pacing: if the GUI stalls, present the frames that were due
         # instead of one-per-tick (owner 2026-11-29: "2-3 frames in several
@@ -231,6 +258,21 @@ class PlaybackEngine(QObject):
         self._current = frame + 1
         self.playhead.emit(frame)
 
+    PREBUFFER_FRAMES = 30       # start decoding the next segment this early
+    PREBUFFER_ON = os.environ.get("MVT_PREBUF", "1") != "0"
+
+    def _prefetch_next(self) -> None:
+        """Warm the NEXT kept segment while the current one still plays, so the
+        jump has video ready instead of a seek stall (owner 2026-12-01)."""
+        if self._next_pipe is not None or self._pipe is None:
+            return
+        if not (0 <= self._idx + 1 < len(self._ranges)):
+            return
+        s, e = self._ranges[self._idx + 1]
+        self._next_pipe = _SegmentPipe(self._src, s, e, self._fps, self._height,
+                                       self._width, parent=self)
+        self._next_pipe.start()
+
     def _segment_done(self, ended_at: int):
         # a pipe killed by a seek still emits finished; without these guards a
         # stale signal walked off the range list (IndexError inside a Qt slot)
@@ -239,17 +281,54 @@ class PlaybackEngine(QObject):
             return
         if not 0 <= self._idx < len(self._ranges):
             return
-        nxt = self._ranges[self._idx][1]
-        if nxt >= self._model.duration_frames and self._idx + 1 >= len(self._ranges):
+        # last kept range -> FINISHED, even when it ends before the source does
+        # (a removed region at the end used to leave the state "playing" with
+        # no pipe: the audio kept running past the cut, tester 2026-11-30)
+        if self._idx + 1 >= len(self._ranges):
             self._set_state("finished")
             return
         self._idx += 1
         if self._idx < len(self._ranges):
             s, e = self._ranges[self._idx]
             self._current = s
-            self._spawn(s, e)
+            if self._next_pipe is not None:      # adopt the warm buffer
+                warm = self._next_pipe
+                self._next_pipe = None           # clear BEFORE _kill_pipe,
+                self._kill_pipe()                # which would stop it
+                self._pipe = warm
+                interval = self._present_ms or max(1, int(1000 / float(self._fps)))
+                self._timer.setInterval(interval)
+                if not self._timer.isActive():
+                    self._timer.start()
+            else:
+                self._spawn(s, e)
+
+    def playable_frame(self, frame: int) -> int | None:
+        """Nearest frame INSIDE this engine's ranges (None = nothing ahead).
+
+        Seeking while playing must land on something the engine can play: a
+        raw seek into a removed span left the pipe empty — video stuck, sound
+        still running (owner 2026-12-03)."""
+        idx = self._range_index(frame)
+        if idx is None:
+            return None
+        s0, e0 = self._ranges[idx]
+        if self._keyframe_mode:
+            # keyframe segments START on their keyframe: a seek during the
+            # preview resumes at the segment's first keyframe, never at the
+            # marker position (owner 2026-12-03)
+            return s0
+        return max(s0, min(frame, e0 - 2))
 
     def _range_index(self, frame: int) -> int | None:
+        if self._keyframe_mode:
+            # explicit ranges are authoritative: never reinterpret them through
+            # the model's deleted regions (that killed the keyframe preview —
+            # no video, audio wandering, owner 2026-12-03)
+            for i, (s, e) in enumerate(self._ranges):
+                if frame < e:
+                    return i
+            return None
         if self._model.is_deleted(frame):
             # inside a deleted gap -> resume at the next kept segment
             for i, (s, e) in enumerate(self._ranges):
@@ -262,6 +341,9 @@ class PlaybackEngine(QObject):
         return None
 
     def _kill_pipe(self):
+        if self._next_pipe is not None:
+            self._next_pipe.stop()
+            self._next_pipe = None
         if self._pipe:
             # (no finished->advance connection to undo: the presenter owns
             # segment advance, see _present)
@@ -276,6 +358,23 @@ class PlaybackEngine(QObject):
     def _set_state(self, s: str):
         self.state = s
         self.state_changed.emit(s)
+
+    @property
+    def height(self) -> int:
+        return self._height
+
+    def retarget_height(self, height: int) -> None:
+        """Adopt a new pipe geometry (window maximised etc.) without losing
+        the playhead: respawn the current segment from the current frame."""
+        height = max(240, min(1440, int(height) - int(height) % 2))
+        if height == self._height:
+            return
+        self._height = height
+        if self.state != "playing" or self._pipe is None:
+            return
+        if self.aspect:
+            self._width = max(2, round(height * self.aspect / 2) * 2)
+        self._spawn(self._current, self._ranges[self._idx][1])
 
     # --- introspection for tests -----------------------------------------------
     def alive_children(self) -> int:
