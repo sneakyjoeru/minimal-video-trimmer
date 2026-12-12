@@ -309,6 +309,8 @@ class MainWindow(QWidget):
         self.btn_finalize.clicked.connect(self._on_finalize)
         self.btn_precise.clicked.connect(self._on_precise)
         self._engine = None                      # PlaybackEngine, step 6
+        self._src_h = 0                          # source height, for the pipe
+        self.preview.resized.connect(self._on_preview_resized)
         self._scrub_timer = None                 # 60 ms scrub debounce (PLAN §2)
         self._scrub_frame = 0
 
@@ -508,6 +510,7 @@ class MainWindow(QWidget):
         info = probe(path)
         model = TrimModel(info.fps, info.duration_frames, [])
         self._media_info = info
+        self._src_h = max(1, info.height)
         self.setWindowTitle(
             f"Minimal Video Trimmer v{VERSION} — {os.path.basename(path)}")
         self.load(model)
@@ -776,10 +779,11 @@ class MainWindow(QWidget):
         from ..playback import PlaybackEngine
         from ..probe import probe as _probe
         info = _probe(self._wf.path)
-        w = max(2, round(self.PREVIEW_H * info.width / max(1, info.height) / 2) * 2)
-        self._engine = PlaybackEngine(self._wf.path, self._model, width=w,
-                                      height=self.PREVIEW_H, ranges=ranges,
-                                      keyframe_mode=True)
+        self._src_h = max(1, info.height)
+        self._engine = PlaybackEngine(self._wf.path, self._model,
+                                      height=self._pipe_h(),
+                                      aspect=info.width / max(1, info.height),
+                                      ranges=ranges, keyframe_mode=True)
         self._engine.playhead.connect(self._on_engine_playhead)
         self._engine.state_changed.connect(self._on_engine_state)
         # start where the playhead (= the last marker set) is; inside a removed
@@ -828,11 +832,13 @@ class MainWindow(QWidget):
             info = _probe(self._wf.path)
             # pipe geometry: scale=-2:H keeps the source aspect — the QImage
             # stride must match the pipe's ACTUAL width (review #8: 854 was
-            # hardcoded and garbled 4:3 sources)
-            w = max(2, round(self.PREVIEW_H * info.width / max(1, info.height)
-                             / 2) * 2)
+            # hardcoded and garbled 4:3 sources). The height follows the
+            # preview widget so a maximised 1440p window is not upscaled from
+            # 480p twice (owner 2026-12-12)
+            self._src_h = max(1, info.height)
             self._engine = PlaybackEngine(self._wf.path, self._model,
-                                          width=w, height=self.PREVIEW_H)
+                                          height=self._pipe_h(),
+                                          aspect=info.width / max(1, info.height))
             self._engine.playhead.connect(self._on_engine_playhead)
         self._engine.state_changed.connect(self._on_engine_state)
         self._play_mode = "normal"
@@ -906,14 +912,38 @@ class MainWindow(QWidget):
         if not raw_rgb:
             return
         w = self._engine._width if self._engine is not None else self.PREVIEW_W
+        h = self._engine.height if self._engine is not None else self.PREVIEW_H
         # bytesPerLine MUST be w*3: Qt pads scanlines to a 4-byte boundary for
         # a 3-byte format whenever the raw width does not divide evenly, which
         # sheared every row of the preview (owner: "skews and interlaces")
-        img = QImage(raw_rgb, w, self.PREVIEW_H, w * 3,
+        img = QImage(raw_rgb, w, h, w * 3,
                      QImage.Format.Format_RGB888)
         self.preview.set_image(img.copy())
 
     PREVIEW_W, PREVIEW_H = 854, 480      # playback pipe geometry (scale=-2:480)
+
+    def _pipe_h(self) -> int:
+        """Pipe height follows the preview widget: a maximised window on a
+        1440p monitor used to upscale 480p twice (once in Qt, smoothly, on
+        the GUI thread) and crawl (owner 2026-12-12). Capped at the source
+        height and at 1080 so decoding never gets more expensive than the
+        source itself."""
+        h = self.preview.height() or self.PREVIEW_H
+        h = max(self.PREVIEW_H, min(1080, h))
+        if self._src_h:
+            h = min(h, self._src_h)
+        return h - (h % 2)
+
+    def _on_preview_resized(self, _h: int):
+        if getattr(self, "_preview_resize_timer", None) is None:
+            self._preview_resize_timer = QTimer(self)
+            self._preview_resize_timer.setSingleShot(True)
+            self._preview_resize_timer.timeout.connect(self._retarget_pipe)
+        self._preview_resize_timer.start(250)
+
+    def _retarget_pipe(self):
+        if self._engine is not None:
+            self._engine.retarget_height(self._pipe_h())
 
     def show_frame(self, frame: int):
         """Preview label: the frame under the playhead (scrub path, PLAN §2),
