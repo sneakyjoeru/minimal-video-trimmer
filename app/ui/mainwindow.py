@@ -996,7 +996,10 @@ class MainWindow(QWidget):
                 gaps = sorted(b - a for a, b in zip(kfs, kfs[1:]) if b - a > 0.05)
                 if gaps:
                     kf_sec = round(gaps[len(gaps) // 2], 1)
-            dlg = PreciseCutDialog(info, self, source_keyframe_sec=kf_sec)
+            kept_sec = sum(e - s for s, e in self._model.kept_ranges()) \
+                / float(self._model.fps)
+            dlg = PreciseCutDialog(info, self, source_keyframe_sec=kf_sec,
+                                   kept_sec=kept_sec)
             dlg.place_above(self.btn_precise)      # Render above the button
             if dlg.exec() != int(dlg.DialogCode.Accepted):
                 return
