@@ -114,6 +114,9 @@ if [ "$(uname)" = "Darwin" ]; then
   cp -r "$SRC/Contents" "$CONT"
   BUNDLE=$(dirname "$CONT")
   rm -f "$PKG"
+  # the swapped-in Contents carry a signature made against the OLD plist
+  # edits: re-sign ad-hoc so Gatekeeper does not call the bundle damaged
+  codesign --force --deep --sign - --timestamp=none "$BUNDLE" || true
   open "$BUNDLE"            # LaunchServices launch: the Dock/SideBar sees it
   "$APP/$EXE" --version || true
 else
