@@ -278,3 +278,49 @@ def test_full_scale_sample_survives_extraction(four, monkeypatch):
     assert wf.tracks and wf.tracks[0].peaks[0] == 32767
     assert wf.mins[0] == -32768
     assert len(wf.tracks) == 4
+
+
+def test_zoomed_view_fades_waveform_edges(qtbot, four):
+    """Zoomed in, the waveform melts into the backdrop over 20 px at the view
+    edges; the video's own start/end keep their hard edge (owner 2026-12-12)."""
+    from PySide6.QtGui import QColor
+    from app.model import TrimModel
+    from app.ui.waveformwidget import BG, WaveformWidget
+
+    info = probe(four)
+    wf = waveform.extract_peaks(four)
+    w = WaveformWidget()
+    qtbot.addWidget(w)
+    w.resize(400, 120)
+    w.set_sources(TrimModel(info.fps, info.duration_frames, []), wf)
+    w.show()
+    qtbot.waitExposed(w)
+    w.update()
+    qtbot.wait(120)
+    content = w.height() - w.BADGE_STRIP
+    y = int(w.BADGE_STRIP + content / 2)   # the zero-amplitude row
+    bg = BG                                 # widget backdrop constant
+
+    def dist(img, x):
+        c = QColor(img.pixelColor(x, y))
+        return (abs(c.red() - bg.red()) + abs(c.green() - bg.green())
+                + abs(c.blue() - bg.blue()))
+
+    w._view = (0.0, wf.duration_sec)        # not zoomed: hard edges
+    w.update()
+    qtbot.wait(120)
+    img0 = w.grab().toImage()
+    d_full = dist(img0, 0)
+    assert d_full > 6, "unzoomed left edge should show waveform"
+    w._view = (1.0, wf.duration_sec - 1.0)  # zoomed: 20 px fades
+    w.update()
+    qtbot.wait(120)
+    img1 = w.grab().toImage()
+    d_edge = dist(img1, 0)
+    d_past = dist(img1, 30)
+    assert d_edge < d_full, "zoomed left edge must fade toward backdrop"
+    assert d_edge <= 12, f"left edge not faded enough: {d_edge}"
+    assert d_past > d_edge, "fade must recede into the waveform"
+    d_redge = dist(img1, w.width() - 1)
+    assert d_redge <= 12 and dist(img1, w.width() - 30) > d_redge, \
+        "right edge must fade and recede"
