@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from ..audio import AudioTrack
 from ..model import TrimModel
+from ..version import VERSION
 from ..waveform import Waveform
 from .previewview import PreviewView
 from .waveformwidget import WaveformWidget
@@ -112,7 +113,9 @@ class MainWindow(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Minimal Video Trimmer")
+        # the version rides in the title bar: "which build am I running" was
+        # unanswerable when an update silently failed (owner 2026-12-12)
+        self.setWindowTitle(f"Minimal Video Trimmer v{VERSION}")
         icon_path = os.path.join(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))), "assets", "app.png")
         if os.path.isfile(icon_path):
@@ -505,7 +508,8 @@ class MainWindow(QWidget):
         info = probe(path)
         model = TrimModel(info.fps, info.duration_frames, [])
         self._media_info = info
-        self.setWindowTitle(f"Minimal Video Trimmer — {os.path.basename(path)}")
+        self.setWindowTitle(
+            f"Minimal Video Trimmer v{VERSION} — {os.path.basename(path)}")
         self.load(model)
         self.start_waveform(path)
         self.start_gpu_detect()     # background, after the UI + file are up
