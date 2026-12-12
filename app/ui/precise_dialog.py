@@ -94,7 +94,8 @@ def store_values(values: dict) -> None:
 
 
 class PreciseCutDialog(QDialog):
-    def __init__(self, info, parent=None, source_keyframe_sec: float = 0.0):
+    def __init__(self, info, parent=None, source_keyframe_sec: float = 0.0,
+                 kept_sec: float = 0.0):
         super().__init__(parent)
         self.setWindowTitle("Precision cut settings")
         self.source = source_values(info)
@@ -140,7 +141,12 @@ class PreciseCutDialog(QDialog):
             "Target file size: derives the video bitrate from the duration "
             "(audio share subtracted). Below 51 MB the audio bitrate drops a "
             "little to keep the size. Edit a bitrate and the size follows.")
-        self._dur = float(getattr(info, "duration_sec", 0.0) or 0.0)
+        # the target-size maths must use the KEPT clip length, not the whole
+        # source: on a trimmed clip the old full-length duration halved the
+        # derived bitrate and the output came out half the target size
+        # (owner 2026-12-12: "Target size failed. Video is 40mb")
+        self._dur = float(kept_sec) if kept_sec > 0 else float(
+            getattr(info, "duration_sec", 0.0) or 0.0)
         self._sync_guard = False
         self.spin_t.valueChanged.connect(self._on_target_changed)
         self.spin_v.valueChanged.connect(self._on_bitrate_changed)
