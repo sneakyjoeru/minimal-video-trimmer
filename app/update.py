@@ -115,11 +115,14 @@ if [ "$(uname)" = "Darwin" ]; then
   BUNDLE=$(dirname "$CONT")
   rm -f "$PKG"
   open "$BUNDLE"            # LaunchServices launch: the Dock/SideBar sees it
+  "$APP/$EXE" --version || true
 else
   rm -rf "$APP"/*
   cp -r "$SRC"/* "$APP"/
   rm -f "$PKG"
   ( cd "$APP" && nohup ./$EXE >/dev/null 2>&1 & )
+  sleep 2
+  "$APP/$EXE" --version || true
 fi
 echo "== done $(date)"
 """
@@ -148,6 +151,7 @@ robocopy "%TMP%\\minimal-video-trimmer" "%APP%" /E /Y /NJH /NJS >>"%LOG%" 2>&1
 echo == copied %ERRORLEVEL% >>"%LOG%"
 del "%PKG%"
 start "" /D "%APP%" "%APP%\\%EXE%"
+"%APP%\\%EXE%" --version >>"%LOG%" 2>&1
 echo == done %DATE% %TIME% >>"%LOG%"
 """
 
