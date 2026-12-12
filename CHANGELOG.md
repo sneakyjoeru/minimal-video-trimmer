@@ -2,6 +2,17 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.76 — 2026-12-12
+
+### Added
+- **The version rides in the window title** (`Minimal Video Trimmer v1.0.76`),
+  so "which build am I running" is answerable at a glance.
+
+### Fixed
+- **The Windows self-update leaves a log** (`%TEMP%\mvt-update.log`) and swaps
+  with robocopy instead of xcopy: UNC destinations, long paths and locked
+  files no longer fail silently — an update that "did nothing" now says why.
+
 ## v1.0.75 — 2026-12-12
 
 ### Fixed
