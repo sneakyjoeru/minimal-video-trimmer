@@ -2,6 +2,26 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.75 — 2026-12-12
+
+### Fixed
+- **The waveform freeze**: `abs(-32768)` is 32768, which overflows the int16
+  peak array, so one full-scale negative sample killed the decode worker and
+  the timeline froze at whatever had streamed so far — the "flat tail" on a
+  real 4-track OBS replay. Magnitudes are now clamped to 32767 everywhere
+  (stream snapshots, sidecar read/write, single-process fallback).
+- **The macOS self-update**: the package is a zip, which BSD tar cannot read;
+  the swap now uses `ditto`, logs to `~/mvt-update.log`, and restarts through
+  LaunchServices (`open`), so the Dock and SideBar see the running app.
+- **The renderer default on macOS**: an auto-saved "CPU (libx264)" from the
+  pre-1.0.73 placeholder refill pinned the CPU forever; the GPU-first default
+  now applies unless the user explicitly picked the CPU (the `activated`
+  signal marks a real pick).
+- **The update check starts with the window**, three seconds after the UI is
+  up — no video needed — and retries while the window is hidden.
+- **The Target size field** is wide enough to show its "off (source bitrate)"
+  text without the spin arrows covering it.
+
 ## v1.0.74 — 2026-12-12
 
 ### Fixed
