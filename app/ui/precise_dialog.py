@@ -133,6 +133,9 @@ class PreciseCutDialog(QDialog):
         self.spin_t.setDecimals(1)
         self.spin_t.setSuffix(" MB")
         self.spin_t.setSpecialValueText("off (source bitrate)")
+        # the special text is long: without this the spin arrows cover the
+        # tail of "off (source bitrate)" (owner 2026-12-12)
+        self.spin_t.setMinimumWidth(200)
         self.spin_t.setToolTip(
             "Target file size: derives the video bitrate from the duration "
             "(audio share subtracted). Below 51 MB the audio bitrate drops a "
