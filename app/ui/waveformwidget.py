@@ -716,4 +716,23 @@ class WaveformWidget(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(BRUSH_HEAD)
             p.drawEllipse(int(px) - 4, self.HEAD_Y - 4, 8, 8)
+        # 4) edge fade when zoomed in: a 20 px ramp at the view edges so the
+        # waveform melts into the backdrop instead of ending in a hard cut;
+        # the video's own start/end keep their hard edge (owner 2026-12-12)
+        FADE = 20
+        dur = self._source_duration()
+        s, e = self._view
+        fade_out = QColor(BG.red(), BG.green(), BG.blue(), 0)
+        if s > 0.005 and FADE < w:
+            g = QLinearGradient(0, 0, FADE, 0)
+            g.setColorAt(0.0, BG)
+            g.setColorAt(1.0, fade_out)
+            p.fillRect(QRect(0, self.BADGE_STRIP, FADE,
+                             h - self.BADGE_STRIP), QBrush(g))
+        if dur > 0 and e < dur - 0.005 and FADE < w:
+            g = QLinearGradient(w - FADE, 0, w, 0)
+            g.setColorAt(0.0, fade_out)
+            g.setColorAt(1.0, BG)
+            p.fillRect(QRect(w - FADE, self.BADGE_STRIP, FADE,
+                             h - self.BADGE_STRIP), QBrush(g))
         p.end()
