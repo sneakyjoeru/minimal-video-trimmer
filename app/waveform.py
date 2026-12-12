@@ -30,6 +30,20 @@ MAX_MIX_TRACKS = 6                # peaks consider at most six tracks (owner
                                   # 2026-12-11: "peaks rendered to up to 6")
 
 
+def _peak_mag(a: int, b: int) -> int:
+    """max(|a|, |b|) clamped to int16.
+
+    abs(-32768) == 32768 does NOT fit in array 'h' (max 32767): one
+    full-scale negative sample killed the decode worker mid-stream and froze
+    the waveform at whatever had streamed so far (owner report 2026-12-12:
+    real 4-track OBS replay on macOS, flat tail after ~40%)."""
+    v = abs(a)
+    w = abs(b)
+    if v < w:
+        v = w
+    return 32767 if v > 32767 else v
+
+
 def normalise_gain(peak_abs: int, max_gain: float = 8.0) -> float:
     """Visual auto-gain for the peaks: the loudest visible peak fills the
     height, capped so silence is not amplified into noise (owner 2026-11-30)."""
@@ -138,7 +152,7 @@ def _read_sidecar(side: str, st: os.stat_result) -> Waveform | None:
                             mn.frombytes(f.read(cnt * 2))
                             mx = array.array("h")
                             mx.frombytes(f.read(cnt * 2))
-                            pk = array.array("h", (max(abs(a), abs(b))
+                            pk = array.array("h", (_peak_mag(a, b)
                                                    for a, b in zip(mn, mx)))
                             tracks.append(TrackWave("", pk, mn, mx))
                         (nlen,) = struct.unpack("<I", f.read(4))
@@ -148,7 +162,7 @@ def _read_sidecar(side: str, st: os.stat_result) -> Waveform | None:
                                 t = tracks[i]
                                 tracks[i] = TrackWave(nm, t.peaks, t.mins, t.maxs)
                         mn, mx = _mix(tracks)
-                        pk = array.array("h", (max(abs(a), abs(b))
+                        pk = array.array("h", (_peak_mag(a, b)
                                                for a, b in zip(mn, mx)))
                         return Waveform(pk, pps, "", mn, mx, tuple(tracks))
                     if ver == 2:
@@ -327,12 +341,12 @@ def iter_peaks(src_path: str):
             with locks[k]:
                 mn = array.array("h", mins_l[k])
                 mx = array.array("h", maxs_l[k])
-            pk = array.array("h", (max(abs(a), abs(b))
+            pk = array.array("h", (_peak_mag(a, b)
                                    for a, b in zip(mn, mx)))
             tracks.append(TrackWave(
                 names[k] if k < len(names) else f"Track {k + 1}", pk, mn, mx))
         mn, mx = _mix(tracks)
-        pk = array.array("h", (max(abs(a), abs(b)) for a, b in zip(mn, mx)))
+        pk = array.array("h", (_peak_mag(a, b) for a, b in zip(mn, mx)))
         return _MinMax(pk, mn, mx, tracks)
 
     while not all(d.is_set() for d in dones):
@@ -384,10 +398,10 @@ def _fallback_peaks(ffmpeg: str, src: str, names: list[str]) -> _MinMax:
             f"waveform: ffmpeg decoded no audio from the source (rc={rc}): "
             f"{err or 'no stderr'}")
     tw = TrackWave(names[0] if names else "Track 1",
-                   array.array("h", (max(abs(a), abs(b))
+                   array.array("h", (_peak_mag(a, b)
                                      for a, b in zip(mins, maxs))), mins, maxs)
     mn, mx = _mix([tw])
-    pk = array.array("h", (max(abs(a), abs(b)) for a, b in zip(mn, mx)))
+    pk = array.array("h", (_peak_mag(a, b) for a, b in zip(mn, mx)))
     return _MinMax(pk, mn, mx, (tw,))
 
 
