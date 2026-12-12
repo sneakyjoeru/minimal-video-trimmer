@@ -2,6 +2,17 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.77 — 2026-12-12
+
+### Changed
+- **Playback resolution follows the window**: the preview pipe decodes at the
+  preview widget's height (480–1080, capped at the source height) instead of
+  a fixed 480p, and resizes live (250 ms debounce) when the window is
+  maximised or restored — a maximised 1440p window no longer upscales 480p
+  twice and crawls with individually visible frames (owner 2026-12-12).
+- The stripe backdrop behind the preview is cached per widget size instead of
+  being repainted line by line on every frame.
+
 ## v1.0.76 — 2026-12-12
 
 ### Added
