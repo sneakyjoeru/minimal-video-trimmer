@@ -8,7 +8,7 @@ from fractions import Fraction
 
 from PySide6.QtCore import QPoint, QRect, QRectF, QTimer, Signal, Qt
 from PySide6.QtGui import (QBrush, QColor, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QPolygon, QWheelEvent)
+                           QPainterPath, QPen, QPixmap, QPolygon, QWheelEvent)
 from PySide6.QtWidgets import QWidget, QSizePolicy
 
 from ..model import TRACK_COLORS, TrimModel
@@ -97,6 +97,12 @@ class WaveformWidget(QWidget):
         self._badge_rect = None                # painted time badge hit area
         self._badge_anim: float | None = None  # 0..1 grow+fade after a click
         self._badge_suppress = False          # until the cursor leaves
+        # static-layer cache: lanes+waveform+labels only change on resize /
+        # zoom / new audio / region edits, while PLAYBACK repaints the widget
+        # on every presented frame (owner 2026-12-12: fullscreen playback
+        # crawled because the per-column Python loop ran 60x per second)
+        self._layer: QPixmap | None = None
+        self._layer_key_cached = None
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._anim_step)
@@ -477,9 +483,30 @@ class WaveformWidget(QWidget):
         """Source frame -> SOURCE seconds (the widget axis)."""
         return self._model.frame_to_seconds(frame)
 
+    def _layer_key(self, w: int, h: int):
+        return (w, h, self._view, id(self._wf),
+                tuple((r.start, r.end, r.deleted, r.track)
+                      for r in (self._model.regions if self._model else [])),
+                tuple(self._unremovable), tuple(self._markers),
+                tuple(self._cut_points))
+
     def paintEvent(self, ev):
-        p = QPainter(self)
         w, h = self.width(), self.height()
+        key = self._layer_key(w, h)
+        if self._layer is None or self._layer_key_cached != key:
+            pix = QPixmap(self.size())
+            p = QPainter(pix)
+            self._paint_static(p, w, h)
+            p.end()
+            self._layer = pix
+            self._layer_key_cached = key
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._layer)
+        self._paint_dynamic(p, w, h)
+        p.end()
+        self.update()
+
+    def _paint_static(self, p: QPainter, w: int, h: int):
         p.fillRect(0, 0, w, h, BG)
         if self._wf is None or self._model is None:
             p.setPen(PEN_TEXT)
@@ -488,7 +515,6 @@ class WaveformWidget(QWidget):
             # file with no audio track (owner report 2026-11-28). Use QRect.
             p.drawText(QRect(8, 4, 200, 20), Qt.AlignLeft | Qt.AlignTop,
                        "no audio")
-            p.end()
             return
         s, e = self._view
         # 1) ONLY deleted segments get a colored lane; every other segment is
@@ -692,8 +718,9 @@ class WaveformWidget(QWidget):
             p.drawPolygon(QPolygon([QPoint(int(cx) - 5, h - 1),
                                     QPoint(int(cx) + 5, h - 1),
                                     QPoint(int(cx), h - 9)]))
-        # 2d) time is shown by the popup ABOVE the timeline (MainWindow)
-        # 2d) time badge ABOVE the playhead head (v1 look, v2 position)
+    def _paint_dynamic(self, p: QPainter, w: int, h: int):
+        # 2d) time badge ABOVE the playhead head (v1 look, v2 position):
+        # hover-driven, so it lives in the dynamic pass, not the cached layer
         rect = self.badge_rect()
         self._badge_rect = rect
         if rect is not None:
@@ -735,4 +762,3 @@ class WaveformWidget(QWidget):
             g.setColorAt(1.0, BG)
             p.fillRect(QRect(w - FADE, self.BADGE_STRIP, FADE,
                              h - self.BADGE_STRIP), QBrush(g))
-        p.end()
