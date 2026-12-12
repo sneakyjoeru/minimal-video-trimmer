@@ -33,6 +33,8 @@ class PreviewView(QWidget):
         self._image: QImage | None = None
         self._message = ""
         self._bg: QPixmap | None = None     # cached stripe backdrop
+        self._scaled: QPixmap | None = None  # per-frame smooth upscale cache
+        self._scaled_for: tuple | None = None
         self.btn_add = QPushButton("Add file…", self)
         self.btn_add.setObjectName("btn_add_file")
         self.btn_add.setCursor(Qt.PointingHandCursor)
@@ -46,6 +48,7 @@ class PreviewView(QWidget):
     # --- content ---------------------------------------------------------------
     def set_image(self, image: QImage | None) -> None:
         self._image = image
+        self._scaled_for = None          # force a re-scale on the next paint
         if image is not None:
             self._message = ""
         self.btn_add.setVisible(self._image is None)
@@ -98,10 +101,18 @@ class PreviewView(QWidget):
             bp.end()
         p.drawPixmap(0, 0, self._bg)
         if self._image is not None:
-            scaled = self._image.scaled(self.size(), Qt.KeepAspectRatio,
-                                        Qt.SmoothTransformation)
-            px = QPixmap.fromImage(scaled)
-            p.drawPixmap((w - scaled.width()) // 2, (h - scaled.height()) // 2, px)
+            # scale ONCE per frame, not once per paint: playback repaints on
+            # every playhead/marker event and the smooth upscale of a 1440p
+            # window dominated the GUI thread (owner 2026-12-12)
+            key = (w, h, id(self._image))
+            if self._scaled is None or self._scaled_for != key:
+                scaled = self._image.scaled(self.size(), Qt.KeepAspectRatio,
+                                            Qt.SmoothTransformation)
+                self._scaled = QPixmap.fromImage(scaled)
+                self._scaled_for = key
+            px = self._scaled
+            pw, ph = px.width(), px.height()
+            p.drawPixmap((w - pw) // 2, (h - ph) // 2, px)
         elif self._message:
             p.setPen(QPen(C_TEXT, 1))
             p.drawText(QRect(8, 8, w - 16, h - 16),
