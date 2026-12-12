@@ -2,6 +2,18 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.81 — 2026-12-12
+
+### Fixed
+- **Dock replacements (SideBar) never showed the running app**: the macOS
+  bundle was a *onefile* app, so LaunchServices held two entries for the same
+  bundle id — the bootloader (`type=BackgroundOnly`) and the extracted child
+  whose executable lives under `/var/folders` with no bundle. A Dock
+  replacement keying on the bundle id or the executable's bundle found the
+  background entry and skipped the app. The macOS build is now a **onedir**
+  app bundle: one process, executable inside the bundle, a textbook regular
+  foreground app. Startup also stops unpacking the payload on every launch.
+
 ## v1.0.80 — 2026-12-12
 
 ### Fixed
