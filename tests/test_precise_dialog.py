@@ -331,3 +331,53 @@ def test_version_flag_answers_without_a_window(capsys):
     from app.version import VERSION
     assert main(["--version"]) == 0
     assert capsys.readouterr().out.strip() == VERSION
+
+
+def test_do_scrub_serves_from_cache_without_ffmpeg(qtbot, tmp_path, monkeypatch):
+    """Timeline clicks route through the cache-first path: a position inside
+    a loaded window paints with no ffmpeg spawn (owner 2026-12-28: navigation
+    on a 1440p60 recording cost a full seek-to-keyframe decode per click)."""
+    import shutil
+    from app.model import TrimModel
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    import array
+    import app.still as still_mod
+
+    src = str(tmp_path / "clip.mkv")
+    shutil.copy(FIXTURE, src)
+    info = probe(src)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(TrimModel(info.fps, info.duration_frames, []),
+             Waveform(array.array("h", [1000] * 100), 100, src))
+    win._show_still(50)
+    win._scrub._thread.join(timeout=30)
+    calls = []
+    monkeypatch.setattr(still_mod, "extract_still",
+                        lambda *a, **k: (calls.append(1), (b"", 0, 0))[1])
+    win._scrub_frame = 52
+    win._do_scrub()                      # the debounced timer calls this
+    assert calls == [], "a cache hit still spawned ffmpeg"
+    assert win.preview.has_image()
+
+
+def test_scrub_fallback_message_when_ffmpeg_missing(qtbot, tmp_path, monkeypatch):
+    import shutil
+    from app.model import TrimModel
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    import array
+    import app.probe as probe_mod
+
+    src = str(tmp_path / "clip.mkv")
+    shutil.copy(FIXTURE, src)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(TrimModel(Fraction(25, 1), 100, []),
+             Waveform(array.array("h", [1000] * 100), 100, src))
+    monkeypatch.setattr(probe_mod, "probe",
+                        lambda p: (_ for _ in ()).throw(FileNotFoundError()))
+    win._scrub_frame = 7
+    win._show_still(7)
+    assert win.preview.message().startswith("frame 7")
