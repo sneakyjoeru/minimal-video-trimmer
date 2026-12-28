@@ -194,10 +194,15 @@ def test_hotkeys_io_delete_space(qtbot, model, wf, monkeypatch):
 def test_seek_refreshes_preview(qtbot, model, wf, monkeypatch):
     """REQUIREMENTS 'preview of current frame': a waveform click/drag scrub
     must re-preview that frame (review #7: show_frame had no seek caller)."""
-    import app.preview as preview
+    import app.still as still_mod
     calls = []
-    monkeypatch.setattr(preview, "scrub_png",
-                        lambda p, f, fps, height=480: calls.append(f) or b"PNGDATA")
+    # the seek path is cache-first now: a miss extracts exactly one still via
+    # app.still.extract_still (owner 2026-12-28); record the sought seconds
+    def fake_still(path, seconds, height=480, src_width=0, src_height=0):
+        calls.append(seconds)
+        return b"\x40" * (640 * 480 * 3), 640, 480
+
+    monkeypatch.setattr(still_mod, "extract_still", fake_still)
     wf = Waveform(wf.peaks, wf.peaks_per_sec,
                   "tests/fixtures/fixture_2a.mkv")  # real source on disk:
     # show_frame/_on_play guard on wf.path (the bare fixture has none)
@@ -208,8 +213,11 @@ def test_seek_refreshes_preview(qtbot, model, wf, monkeypatch):
     win.show()
     calls.clear()                      # load scrubbed frame 0 once
     win._on_seek(120)                  # same path the widget's seek emits
-    qtbot.waitUntil(lambda: bool(calls), timeout=500)
-    assert calls == [120]              # debounced scrub ran for the sought frame
+    fps = float(model.fps)
+    qtbot.waitUntil(lambda: bool(calls), timeout=5000)
+    assert calls and abs(calls[-1] - 120 / fps) < 0.01, calls
+    # the still travels worker -> attribute -> 60 ms poll timer: wait for it
+    qtbot.waitUntil(lambda: win.preview.has_image(), timeout=5000)
 
 
 def test_start_waveform_is_async(qtbot, model):
