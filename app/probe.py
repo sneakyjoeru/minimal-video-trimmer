@@ -12,6 +12,39 @@ import os
 import shutil
 import subprocess
 import sys
+
+_HW_CACHE: dict[str, bool] = {}
+
+
+def hwaccel_args(src: str) -> list[str]:
+    """GPU decode flags for one-frame decodes, probed once per platform.
+
+    A timeline scrub decodes from the previous keyframe to the target: on a
+    1440p60 HEVC recording that is up to ~120 CPU frames per still (tens of
+    ms each). The platform decoder cuts that to ~1-2 ms per frame; the probe
+    costs one extra ffmpeg run per app launch, cached per kind (owner
+    2026-12-28: timeline navigation "wasn't snappy" on the big recording)."""
+    kind = {"win32": "d3d11va", "darwin": "videotoolbox"}.get(sys.platform)
+    if not kind:
+        return []
+    if kind not in _HW_CACHE:
+        try:
+            ff = _resolve("ffmpeg")
+        except FileNotFoundError:
+            ff = None
+        if ff is None:
+            _HW_CACHE[kind] = False
+        else:
+            try:
+                from . import subproc
+                p = subproc.run(
+                    [ff, "-v", "error", "-hwaccel", kind, "-ss", "1",
+                     "-i", src, "-frames:v", "1", "-f", "null", "-"],
+                    capture_output=True, timeout=15)
+                _HW_CACHE[kind] = p.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                _HW_CACHE[kind] = False
+    return ["-hwaccel", kind] if _HW_CACHE[kind] else []
 from dataclasses import dataclass
 from fractions import Fraction
 
