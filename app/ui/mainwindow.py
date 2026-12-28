@@ -959,17 +959,11 @@ class MainWindow(QWidget):
         self._scrub_timer.start(60)
 
     def _do_scrub(self):
-        frame = getattr(self, "_scrub_frame", 0)
-        try:
-            from PySide6.QtGui import QImage
-            from ..preview import scrub_png
-            img = QImage()
-            img.loadFromData(scrub_png(self._wf.path, frame, self._model.fps,
-                                       height=self.PREVIEW_H),
-                             "PNG")
-            self.preview.set_image(img)
-        except (OSError, RuntimeError):     # ffmpeg missing/failed — never
-            self.preview.set_message(f"frame {frame}")   # swallow test failures
+        # timeline clicks/drag route through the SAME cache-first path as the
+        # playback stills: a spawn per scrub cost 2-4 s on a 1440p60 recording
+        # (seek-to-keyframe distance decoded on the CPU), which is exactly the
+        # "navigation wasn't snappy" report (owner 2026-12-28)
+        self._show_still(getattr(self, "_scrub_frame", 0))
 
     def _on_precise(self):
         """Precision cut: ask for the output format, then re-encode."""
@@ -1245,7 +1239,11 @@ class MainWindow(QWidget):
             cache.prime(seconds)
             self._request_still(seconds, info)
         except Exception:                              # noqa: BLE001
-            pass
+            # ffmpeg missing/failed: keep the old "frame N" fallback text so
+            # the timeline is never silent about why the preview is blank
+            if not self.preview.has_image():
+                self.preview.set_message(
+                    f"frame {getattr(self, '_scrub_frame', 0)}")
 
     def _request_still(self, seconds: float, info):
         """One worker extracts stills; only the NEWEST request is painted."""
