@@ -10,7 +10,7 @@ from __future__ import annotations
 import subprocess
 
 from . import subproc
-from .probe import _resolve
+from .probe import _resolve, hwaccel_args
 
 
 def extract_still(src: str, seconds: float, height: int = 480,
@@ -24,7 +24,8 @@ def extract_still(src: str, seconds: float, height: int = 480,
     else:                                  # unknown aspect: let ffmpeg scale
         size = ["-vf", f"scale=-2:{height}"]
         ow, oh = 0, height
-    argv = [_resolve("ffmpeg"), "-nostdin", "-v", "error",
+    argv = [_resolve("ffmpeg"), "-nostdin", "-v", "error"] + \
+        hwaccel_args(src) + [
             "-ss", f"{seconds:.6f}", "-i", src,
             "-map", "0:v:0", "-frames:v", "1",
             *size, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
