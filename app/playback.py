@@ -10,7 +10,6 @@ reaped, the playhead jumps to the next kept segment and a new process spawns
 from __future__ import annotations
 
 import os
-import sys
 
 import subprocess
 
@@ -23,27 +22,9 @@ from contextlib import nullcontext as _nullcontext
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
 
 from .model import TrimModel
-from .probe import _resolve
+from .probe import _resolve, hwaccel_args
 
 FRAME_BUF = 64            # reader runs ahead of the presenter (bounded)
-
-_HW_CACHE: dict[str, bool] = {}
-
-
-def _hwaccel_ok(kind: str, ff: str, src: str) -> bool:
-    """One-off probe: can THIS build decode through <kind>? Cached per kind:
-    a GPU decode takes 1440p60 HEVC off the CPU (owner 2026-12-12: fullscreen
-    playback crawled on an RTX 3050 machine)."""
-    if kind in _HW_CACHE:
-        return _HW_CACHE[kind]
-    try:
-        p = subproc.run([ff, "-v", "error", "-hwaccel", kind, "-ss", "1",
-                         "-i", src, "-frames:v", "1", "-f", "null", "-"],
-                        capture_output=True, timeout=15)
-        _HW_CACHE[kind] = p.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        _HW_CACHE[kind] = False
-    return _HW_CACHE[kind]
 
 
 class _SegmentPipe(QObject):
@@ -72,11 +53,7 @@ class _SegmentPipe(QObject):
         ff = _resolve("ffmpeg")
         t0 = float(self.start_frame) / float(self._fps)
         t1 = float(self.end_frame) / float(self._fps)
-        hw: list[str] = []
-        kind = {"win32": "d3d11va", "darwin": "videotoolbox"}.get(
-            sys.platform)
-        if kind and _hwaccel_ok(kind, ff, self._src):
-            hw = ["-hwaccel", kind]
+        hw = hwaccel_args(self._src)
         self._proc = subproc.popen(
             # PLAN §2 input-side seek: -ss/-to BEFORE -i (review #9: output-
             # side -ss decodes from file start on every deep seek/respawn;
