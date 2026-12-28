@@ -2,6 +2,18 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.82 — 2026-12-28
+
+### Fixed
+- **Crash on audio drift re-sync during playback**: `AudioTrack.sync()` compared
+  `self._player.playbackState()` against the bare class name `QMediaPlayer`,
+  which is only imported inside the lazy `_qt()` helper — every re-sync after
+  a >800 ms drift raised `NameError: name 'QMediaPlayer' is not defined` and
+  killed the playback frame pump (`_on_engine_playhead` -> `_present_engine_frame`
+  -> `sync`). Observed repeatedly on the installed Windows build 2026-12-20
+  21:51-21:52 (`video-trimmer-error.log`). The comparison now goes through the
+  player instance (`self._player.PlayingState`).
+
 ## v1.0.81 — 2026-12-12
 
 ### Fixed
