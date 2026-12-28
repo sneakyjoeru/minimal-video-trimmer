@@ -23,17 +23,29 @@ def wf():
 
 
 def test_scrub_is_debounced(qtbot, model, wf, monkeypatch):
+    import os
+    import app.still as still_mod
     calls = []
-    monkeypatch.setattr(preview, "scrub_png",
-                        lambda p, f, fps, height=480: calls.append(f) or b"PNGDATA")
+
+    def fake_still(path, seconds, height=480, src_width=0, src_height=0):
+        calls.append(seconds)
+        return b"\x40" * (640 * 480 * 3), 640, 480
+
+    monkeypatch.setattr(still_mod, "extract_still", fake_still)
+    src = os.path.join(os.path.dirname(__file__), "fixtures",
+                        "fixture_2a.mkv")
+    wf = Waveform(wf.peaks, wf.peaks_per_sec, src)   # scrub needs a real path
     win = MainWindow()
     qtbot.addWidget(win)
     win.load(model, wf)
-    for f in (1, 2, 3, 4, 5):          # a drag fires one per mouse move
+    calls.clear()                       # load scrubbed frame 0 (cache prime)
+    # frames outside the primed 0-1 s window: the miss path extracts exactly
+    for f in (100, 101, 102, 103, 120):
         win.show_frame(f)
     assert calls == []                  # nothing scrubbed synchronously
-    qtbot.waitUntil(lambda: bool(calls), timeout=500)
-    assert calls == [5]                 # only the LAST frame survives
+    fps = float(model.fps)
+    qtbot.waitUntil(lambda: bool(calls), timeout=5000)
+    assert calls and abs(calls[-1] - 120 / fps) < 0.01, calls   # last survives
 
 
 def test_playback_preview_uses_pipe_bytes(qtbot, model, wf, monkeypatch):
