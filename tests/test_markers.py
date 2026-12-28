@@ -41,7 +41,7 @@ def test_marker_lines_are_painted(qtbot, model, wf):
     img = w.grab().toImage()
     found = False
     for x in range(img.width()):
-        c = img.pixelColor(x, 8)
+        c = img.pixelColor(x, w.BADGE_STRIP + 8)
         if (abs(c.red() - MARKER_COLOR.red()) < 25
                 and abs(c.green() - MARKER_COLOR.green()) < 25
                 and abs(c.blue() - MARKER_COLOR.blue()) < 40):
@@ -261,8 +261,8 @@ def test_only_deleted_segments_are_colored(qtbot, model, wf):
     red = LANE_QCOLORS["red"]
     x_kept = int(win.wave.time_to_x(model.frame_to_seconds(240)))
     x_del = int(win.wave.time_to_x(model.frame_to_seconds(150)))
-    c_kept = img.pixelColor(x_kept, 10)
-    c_del = img.pixelColor(x_del, 10)
+    c_kept = img.pixelColor(x_kept, win.wave.BADGE_STRIP + 10)
+    c_del = img.pixelColor(x_del, win.wave.BADGE_STRIP + 10)
     assert c_del.red() > c_del.green() + 40, "deleted lane not drawn"
     assert not (c_kept.red() > c_kept.green() + 40), \
         "kept segment must not be highlighted"
@@ -312,7 +312,7 @@ def test_marker_badge_emits_close(qtbot, model, wf):
     got = []
     w.marker_close_requested.connect(got.append)
     x = int(w._marker_xs[1])
-    QTest.mouseClick(w, Qt.LeftButton, Qt.NoModifier, QPoint(x, 10))
+    QTest.mouseClick(w, Qt.LeftButton, Qt.NoModifier, QPoint(x, w.height() - 30))
     assert got == [1], "clicking the ✕ badge must emit that marker's index"
 
 
@@ -352,7 +352,7 @@ def test_marker_drag_moves_marker(qtbot, model, wf):
     win._set_marker_at(300)
     win.wave.set_markers(win._markers)
     w = win.wave
-    grip_y = 26                                  # the ≡ handle under the ✕
+    grip_y = w.height() - 12                       # the ≡ grip at the bottom
     x0 = int(w._marker_xs[0])
     QTest.mousePress(w, Qt.LeftButton, Qt.NoModifier, QPoint(x0, grip_y))
     QTest.mouseMove(w, QPoint(x0 + 60, grip_y))
@@ -557,6 +557,17 @@ def test_right_click_deletes_and_restores_region(qtbot, model, wf):
     assert model.regions == [], "right-click on a deleted region must restore it"
 
 
+def test_install_ffmpeg_is_rightmost_on_the_marker_row(qtbot, model, wf):
+    """Install ffmpeg sits at the right end of the button line (owner
+    2026-11-30)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1000, 640)
+    win.load(model, wf)
+    win.show()
+    assert win.btn_install.x() > win.btn_undo.x() + win.btn_undo.width()
+
+
 def test_delete_button_tooltip_mentions_right_click(qtbot, model, wf):
     win = MainWindow()
     qtbot.addWidget(win)
@@ -583,16 +594,21 @@ def test_window_geometry_is_remembered(qtbot, model, wf):
 
 
 def test_keyframe_cut_preview_points(qtbot, model, wf):
-    """Pink triangles mark where a keyframe cut will actually start: the
-    keyframe at/just before each kept range (owner 2026-11-29)."""
+    """Triangles mark the fast cut only where it really removes material.
+
+    With keyframes every 2 s this removal (4.8-7.2 s) cannot be split: the cut
+    keeps it, so the span is hatched and carries NO triangle (owner 2026-12-03).
+    """
     win = MainWindow()
     qtbot.addWidget(win)
     win.load(model, wf)
     win._keyframes = [0.0, 2.0, 4.0, 6.0, 8.0]
-    model.add_region(120, 180)          # kept ranges start at 0 and 180
+    win._kf_result = []                 # scan finished -> final positions
+    model.add_region(120, 180)          # 4.8-7.2 s
     win.refresh_cut_preview()
-    # range 2 starts at frame 180 = 7.2 s -> keyframe at or before = 6.0 s
-    assert win.wave._cut_points == [6.0]
+    assert win.wave._cut_points == [], win.wave._cut_points
+    assert win.wave._unremovable == [(120, 180)], win.wave._unremovable
+    assert "cannot remove" in win.wave.unremovable_tip_at(win.wave.time_to_x(5.5))
 
 
 def test_gpu_selector_is_readable(qtbot, model, wf):
@@ -603,8 +619,12 @@ def test_gpu_selector_is_readable(qtbot, model, wf):
 
 
 def test_keyframe_preview_ranges_and_play_buttons(qtbot, model, wf):
-    """Two play modes: precise (Space) and a keyframe preview that starts each
-    kept segment at the preceding keyframe (owner 2026-11-29)."""
+    """Two play modes: precise (Space) and a keyframe preview. The preview
+    plays the kept spans only; the cut boundaries (keyframes inside the removed
+    regions) are shown as the purple triangles, computed by the cut itself."""
+    from app.finalize import keyframe_ranges
+    from app.ui.mainwindow import cut_preview_points
+
     win = MainWindow()
     qtbot.addWidget(win)
     win.load(model, wf)
@@ -612,26 +632,32 @@ def test_keyframe_preview_ranges_and_play_buttons(qtbot, model, wf):
     win._keyframes = [0.0, 2.0, 4.0, 6.0, 8.0]
     ranges = win._keyframe_ranges()
     assert ranges is not None
-    # second segment starts at frame 180 = 7.2 s -> keyframe 6.0 s = frame 150
-    assert ranges[1] == (150, 500)
-    assert win.btn_play_kf is not None
-    assert "keyframe" in win.btn_play_kf.toolTip().lower()
-    assert "precision" in win.btn_play.toolTip().lower()
+    assert ranges == keyframe_ranges(model.kept_ranges(), win._keyframes,
+                                     model.fps, model.duration_frames), ranges
+    assert ranges[1][0] == 150, ranges     # starts on keyframe 6.0 s
+    from app.finalize import unremovable_regions
+    flagged = unremovable_regions(model.regions, model.kept_ranges(),
+                                  win._keyframes, model.fps,
+                                  model.duration_frames)
+    assert flagged, "this removal cannot be split by the fast cut"
+    assert 6.0 not in cut_preview_points(model, win._keyframes)
+    tip = win.btn_play.toolTip().lower()
+    assert "keyframe" in tip and "hold" in tip, tip
 
 
-def test_purple_keyframe_affordances(qtbot, model, wf):
-    """Purple triangle on the keyframe play button and on the cut markers;
-    Precision cut sits left of Keyframe cut (owner 2026-11-29)."""
+def test_keyframe_affordances(qtbot, model, wf):
+    """One play button with a hold gesture; purple markers on the timeline;
+    Precision cut sits left of Keyframe cut (owner 2026-11-30)."""
     from app.ui.waveformwidget import BRUSH_CUT
     win = MainWindow()
     qtbot.addWidget(win)
     win.resize(1000, 600)
     win.load(model, wf)
     win.show()
-    assert not win.btn_play_kf.icon().isNull(), "keyframe play has no icon"
-    assert not win.btn_play.icon().isNull(), "precise play has no icon"
+    assert not win.btn_play.icon().isNull(), "play button has no icon"
     assert BRUSH_CUT.color().blue() > 200 and BRUSH_CUT.color().green() < 140
     assert win.btn_precise.x() < win.btn_finalize.x(), "Precision must be left"
+
 
 
 def test_keyframe_ranges_stay_inside_removed_regions():
@@ -651,12 +677,12 @@ def test_buttons_disabled_without_media(qtbot, model, wf):
     win = MainWindow()
     qtbot.addWidget(win)
     for b in (win.btn_marker, win.btn_del_segment, win.btn_restore,
-              win.btn_play, win.btn_play_kf, win.btn_undo,
+              win.btn_play, win.btn_undo,
               win.btn_finalize, win.btn_precise):
         assert not b.isEnabled(), f"{b.objectName()} enabled without media"
     win.load(model, wf)
     for b in (win.btn_marker, win.btn_del_segment, win.btn_restore,
-              win.btn_play, win.btn_play_kf):
+              win.btn_play):
         assert b.isEnabled(), f"{b.objectName()} still disabled after load"
     # no regions yet -> cut buttons stay off, Undo stays off
     assert not win.btn_finalize.isEnabled() and not win.btn_precise.isEnabled()
@@ -718,3 +744,613 @@ def test_play_from_inside_removed_region_starts_next_kept(qtbot, model, wf):
     assert win._play_start_frame() == 200
     win._on_seek(50)                    # inside the first kept span
     assert win._play_start_frame() == 50
+
+
+def test_marker_drag_moves_its_deleted_region(qtbot, model, wf):
+    """A marker is a cut boundary: dragging it moves the region edges that sit
+    on it and the keyframe preview is recomputed (owner 2026-11-30)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    win._keyframes = [0.0, 2.0, 4.0, 6.0, 8.0]
+    win._kf_result = []
+    win._set_marker_at(100)
+    win._set_marker_at(200)
+    model.set_span_deleted(100, 200, True)
+    assert [(r.start, r.end) for r in model.regions] == [(100, 200)]
+    idx = sorted(win._markers).index(200)
+    win._on_marker_moved(idx, 250)          # drag the right marker
+    win._on_markers_settled()
+    assert [(r.start, r.end) for r in model.regions] == [(100, 250)]
+    assert win.wave._cut_points, "keyframe preview was not recomputed"
+
+
+def test_play_with_everything_deleted_does_not_hang(qtbot, model, wf):
+    """No kept ranges -> no engine, no hang, a message instead (owner
+    2026-11-30: deleting the start left video black, sound playing, UI hung)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    model.regions = []
+    model.set_span_deleted(0, model.duration_frames, True)
+    assert model.kept_ranges() == []
+    win._on_play()                         # must return, not spin
+    assert win._engine is None or win._engine.state == "stopped"
+    assert "Nothing left" in win.preview.message()
+
+
+def test_owner_sequence_marker_move_then_region_recreate(qtbot, model, wf):
+    """Replay of the reported sequence: mark, delete a region, DRAG a marker,
+    delete again, delete the start, then play — the playhead must land inside a
+    kept range and the engine range must be valid (owner 2026-11-30)."""
+    import os
+    from app.probe import probe
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    win._keyframes = [0.0, 2.0, 4.0, 6.0, 8.0]
+    win._set_marker_at(100)
+    win._set_marker_at(300)
+    model.set_span_deleted(100, 300, True)          # red region
+    idx = sorted(win._markers).index(300)
+    win._on_marker_moved(idx, 400)                  # drag the right marker
+    win._on_markers_settled()
+    model.set_span_deleted(0, 400, True)            # delete the start too
+    kept = model.kept_ranges()
+    assert kept, "everything got deleted by the sequence"
+    start = win._play_start_frame()
+    assert any(s <= start < e for s, e in kept), \
+        f"play starts outside a kept range: start={start} kept={kept}"
+    # the guard must not leave playback pointing at nothing
+    win._on_play()
+    engines = win._engine
+    assert engines is None or engines.state in ("stopped", "playing")
+
+
+def test_playback_after_marker_move_presents_frames(qtbot, model, tmp_path):
+    """Same sequence with a REAL file on disk: pressing play must present a
+    picture (the reported failure was sound with no video and a hung UI)."""
+    import shutil
+    from app.probe import probe
+    from app.waveform import Waveform
+    src = str(tmp_path / "clip.mkv")
+    shutil.copy(os.path.join(os.path.dirname(__file__), "fixtures",
+                             "fixture_2a.mkv"), src)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    wf = Waveform(array.array("h", [1000] * 100), 100, src)
+    win.load(model, wf)
+    win._keyframes = [0.0, 10.0]
+    win._set_marker_at(100)
+    win._set_marker_at(300)
+    model.set_span_deleted(100, 300, True)
+    idx = sorted(win._markers).index(300)
+    win._on_marker_moved(idx, 400)
+    win._on_markers_settled()
+    model.set_span_deleted(0, 400, True)
+    win._on_play()
+    qtbot.wait(1500)
+    presented = win.preview.has_image()
+    win._on_play()                       # stop
+    assert presented, "no picture after the marker-move sequence"
+
+
+def test_both_play_buttons_start_at_the_playhead(qtbot, model, wf):
+    """A marker is only a mark; playback follows the PLAYHEAD (owner
+    2026-11-30: "playhead, not marker")."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    win._keyframes = [0.0, 2.0, 4.0, 6.0, 8.0]
+    win.wave.set_playhead(0.0)
+    win._set_marker_at(150)                 # marker in the middle
+    assert win._playhead_frame() == 0, "a marker must not move the playhead"
+    win._on_seek(150)                       # the user's position
+    assert win._playhead_frame() == 150
+    # precise playback start
+    assert win._play_start_frame() == 150
+    # keyframe playback start: inside the enclosing keyframe range
+    ranges = win._keyframe_ranges()
+    f = win._play_start_frame()
+    seg = next(((s, e) for s, e in ranges if s <= f < e), ranges[0])
+    assert seg[0] <= 150 < seg[1], f"keyframe range misses the marker: {seg}"
+
+
+def test_hold_play_button_starts_keyframe_preview(qtbot, model, wf, monkeypatch):
+    """Holding the single play button for half a second plays the keyframe
+    preview; a short click plays the precise result (owner 2026-11-30)."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 520)
+    win.load(model, wf)
+    win.show()
+    fired = []
+    monkeypatch.setattr(win, "_on_play_keyframe", lambda: fired.append("kf"))
+    monkeypatch.setattr(win, "_on_play", lambda: fired.append("precise"))
+    btn = win.btn_play
+    # short click -> precise
+    QTest.mouseClick(btn, Qt.LeftButton, Qt.NoModifier, QPoint(10, 10))
+    assert fired == ["precise"], fired
+    fired.clear()
+    # hold -> keyframe, and the release must not also fire the click
+    QTest.mousePress(btn, Qt.LeftButton, Qt.NoModifier, QPoint(10, 10))
+    qtbot.wait(700)
+    QTest.mouseRelease(btn, Qt.LeftButton, Qt.NoModifier, QPoint(10, 10))
+    assert fired == ["kf"], fired
+
+
+def test_audio_stops_when_playback_finishes(qtbot, model, wf, monkeypatch):
+    """When the engine reports finished the sound must stop and the transport
+    icon return to Play (tester 2026-11-30: audio played past the last cut)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    stopped = []
+    monkeypatch.setattr(win.audio, "stop", lambda: stopped.append(True))
+    win._set_transport(True)
+    win._on_engine_state("finished")
+    assert stopped, "audio.stop() was not called"
+    assert win._playing is False
+
+
+def test_time_entry_jumps_the_playhead(qtbot, model, wf):
+    """Typing/pasting a time in the field right of Undo moves the playhead;
+    hours are supported and a bad value is marked, not applied."""
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(1000, 520)
+    win.load(model, wf)
+    win.show()
+    assert win.time_entry.isEnabled()
+    assert win.time_entry.x() > win.btn_undo.x() + win.btn_undo.width()
+    win.time_entry.setFocus()
+    qtbot.wait(20)
+    win.time_entry.setText("0:00:07.200")
+    QTest.keyClick(win.time_entry, Qt.Key_Return)
+    assert win._playhead_frame() == 180            # 7.2 s at 25 fps
+    win.time_entry.setFocus()
+    win.time_entry.setText("nonsense")
+    QTest.keyClick(win.time_entry, Qt.Key_Return)
+    assert win._playhead_frame() == 180, "bad input must not move the playhead"
+
+
+def test_mouse_move_sets_the_hover_position(qtbot, model, wf):
+    """The badge depends on hover tracking; a synthesized move must set it."""
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 520)
+    win.load(model, wf)
+    win.show()
+    assert win.wave.hasMouseTracking()
+    ev = QMouseEvent(QEvent.Type.MouseMove, QPointF(123, 40), QPointF(123, 40),
+                     Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+    win.wave.mouseMoveEvent(ev)
+    assert win.wave._hover_x == 123
+
+
+def test_triangles_appear_immediately_and_snap_to_real_keyframes(qtbot, model, wf):
+    """Triangles show RIGHT AWAY near the cut edge (estimate) and move silently
+    to the real keyframe once the scan knows it (owner 2026-12-01)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf)
+    model.add_region(100, 300)
+    win._keyframes = []                      # scan not there yet
+    win._kf_result = None
+    win.refresh_cut_preview()
+    assert win.wave._cut_points, "no triangle at all before the scan"
+    provisional = list(win.wave._cut_points)
+    win._keyframes = [0.0, 4.0, 8.0]         # scan arrives
+    win._kf_result = []
+    win.refresh_cut_preview()
+    # this removal has no keyframe strictly inside it, so the fast cut cannot
+    # remove it: the provisional triangles give way to the red hatch
+    assert win.wave._cut_points != provisional, "provisional marks never went away"
+    assert win.wave._unremovable, "no hatch on a removal the cut keeps"
+
+def test_still_extraction_is_async_and_probe_is_cached(qtbot, model, wf, tmp_path, monkeypatch):
+    """A scrub must never block the GUI: the exact-frame extraction runs on a
+    worker and only the newest request paints. The source is probed once, not
+    per click (owner 2026-12-01)."""
+    import shutil, time as _t
+    from app import still as still_mod
+    from app.probe import probe
+    from app.waveform import Waveform
+
+    src = str(tmp_path / "clip.mkv")
+    shutil.copy(os.path.join(os.path.dirname(__file__), "fixtures",
+                             "fixture_2a.mkv"), src)
+    info = probe(src)
+    wf2 = Waveform(array.array("h", [1000] * 100), 100, src)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load(model, wf2)
+    win.show()                                # the still poll paints only
+    win._media_info = info                    # probe already done by load_path
+
+    probes = []
+    orig_probe = probe
+    monkeypatch.setattr("app.probe.probe",
+                        lambda p: probes.append(p) or orig_probe(p))
+    win._media_info = info                    # load_path caches the probe
+    t0 = _t.monotonic()
+    win._show_still(50)                       # first click: spawns the worker
+    dt = _t.monotonic() - t0
+    assert dt < 0.2, f"first scrub blocked the GUI for {dt:.2f}s"
+    assert win._still_thread is not None and win._still_thread.is_alive()
+    qtbot.waitUntil(lambda: win.preview.has_image(), timeout=8000)
+    assert win.preview.has_image(), "worker still never painted"
+    win._show_still(52)
+    win._show_still(54)
+    assert probes == [], f"probed {len(probes)} times; the cache must hold"
+
+
+def test_markers_start_at_the_same_line_as_the_playhead_head(qtbot, model, wf):
+    """The top edge of the marker line and the playhead head align at the
+    strip's bottom, and the peaks render below it (owner 2026-12-02)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(model, wf)
+    win.show()
+    assert win.wave.minimumHeight() == win.wave.maximumHeight() == 150, \
+        'the timeline band must be a fixed height'
+    assert win.wave.HEAD_Y - 4 == win.wave.BADGE_STRIP
+    assert win.wave.BADGE_STRIP <= 36, 'the badge strip must stay tight'
+
+
+def test_badge_follows_the_hover_position(qtbot, model, wf):
+    """The badge appears while the cursor is near the playhead and
+    disappears once it leaves (owner 2026-12-01)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 520)
+    win.load(model, wf)
+    win.show()
+    win.wave.set_playhead(3.0)
+    win.wave._hover_x = float(win.wave.time_to_x(3.0))
+    assert win.wave.badge_rect() is not None
+    win.wave._hover_x = 5.0
+    assert win.wave.badge_rect() is None
+    win.wave._hover_x = None            # leave -> re-armed
+    win.wave._hover_x = float(win.wave.time_to_x(3.0))
+    assert win.wave.badge_rect() is not None
+
+def test_time_badge_strip_and_v1_animation(qtbot, model, wf):
+    """Peaks/markers/playhead all start at the strip's bottom; the badge lives
+    above them; a click copies with the v1 grow-and-fade animation and the
+    badge re-arms only after the cursor leaves (owner 2026-12-02)."""
+    from PySide6.QtGui import QGuiApplication
+    from app.timecode import format_timecode
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(model, wf)
+    win.show()
+    w = win.wave
+    assert w.HEAD_Y - 4 == w.BADGE_STRIP, "playhead head top must equal the strip"
+    w.set_playhead(3.2)
+    w._hover_x = float(w.time_to_x(3.2))
+    rect = w.badge_rect()
+    assert rect is not None and rect.top() == 0
+    assert rect.bottom() <= w.BADGE_STRIP
+    w.timecode_clicked.emit(3.2)           # copies AND animates
+    assert QGuiApplication.clipboard().text() == format_timecode(3.2)
+    assert w._badge_anim is not None, "the v1 animation did not start"
+    assert w.badge_rect() is not None, "the badge is invisible while animating"
+    w._badge_anim = 0.5
+    grown = w.badge_rect()
+    w._badge_anim = 0.0
+    for _ in range(25):
+        w._anim_step()
+    assert w._badge_anim is None, "animation never finished"
+    assert w.badge_rect() is None, "badge re-showed right after the animation"
+    w._hover_x = None                      # leave -> re-armed
+    w._badge_suppress = False
+    w._hover_x = float(w.time_to_x(3.2))
+    assert w.badge_rect() is not None, "badge did not come back"
+
+
+
+def test_keyframe_preview_matches_the_purple_triangles(qtbot, model, wf):
+    """The keyframe preview plays the SAME ranges the instant cut uses, so each
+    segment starts on its purple triangle — inside the preceding deletion — and
+    stops at the next one (owner 2026-12-03)."""
+    from app.finalize import keyframe_ranges
+    from app.ui.mainwindow import cut_preview_points
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(model, wf)
+    model.add_region(200, 400)               # kept: [0,200) and [400,500)
+    win._keyframes = [0.0, 2.0, 6.0, 10.0]   # keyframes inside both removals
+    win._kf_result = []
+    ranges = win._keyframe_ranges()
+    assert ranges == keyframe_ranges(model.kept_ranges(), win._keyframes,
+                                     model.fps, model.duration_frames), ranges
+    from app.finalize import unremovable_regions
+    fps = float(model.fps)
+    tris = cut_preview_points(model, win._keyframes)
+    flagged = unremovable_regions(model.regions, model.kept_ranges(),
+                                  win._keyframes, model.fps,
+                                  model.duration_frames)
+
+    def _known(fr: int) -> bool:
+        return (round(fr / fps, 6) in tris
+                or any(a <= fr < b for a, b in flagged))
+    kept_edges = {v for span in model.kept_ranges() for v in span}
+    for s, e in ranges:
+        # a boundary is a triangle, a hatched span, or a kept edge (no keyframe
+        # inside the removal: the cut falls back to the edge)
+        assert _known(s) or s in kept_edges, (s, tris, flagged)
+        if e < model.duration_frames:
+            assert _known(e) or _known(e - 1) or e in kept_edges, (e, tris)
+    # it does NOT behave like plain playback: the first segment starts inside
+    # the deletion, before the kept span
+    assert ranges[0][0] < 200, ranges
+
+
+def test_space_tap_plays_normally_and_hold_starts_keyframe(qtbot, model, wf, monkeypatch):
+    """A Space tap toggles normal playback; holding Space for half a second
+    starts the keyframe preview (owner 2026-12-03)."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(model, wf)
+    calls = []
+    monkeypatch.setattr(win, "_on_play", lambda: calls.append("normal"))
+    monkeypatch.setattr(win, "_on_play_keyframe", lambda: calls.append("keyframe"))
+
+    QTest.keyPress(win, Qt.Key_Space)
+    QTest.keyRelease(win, Qt.Key_Space)
+    assert calls == ["normal"], calls
+
+    calls.clear()
+    QTest.keyPress(win, Qt.Key_Space)
+    qtbot.wait(700)                        # held past the 500 ms threshold
+    QTest.keyRelease(win, Qt.Key_Space)
+    assert calls == ["keyframe"], calls
+
+
+def test_transport_keeps_the_keyframe_icon_while_playing(qtbot, model, wf):
+    """The respawn state churn must not drop the keyframe (pause) icon back to
+    the normal one mid-preview (owner 2026-12-03)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(model, wf)
+    win._play_mode = "keyframe"
+    win._on_engine_state("playing")        # play() emits this on every respawn
+    assert win._keyframe_mode is True, "keyframe icon lost while playing"
+    win._on_engine_state("finished")
+    assert win._keyframe_mode is False and win._play_mode == "normal"
+
+
+def test_keyframe_icon_survives_a_seek_respawn(qtbot, model, wf):
+    """Moving the playhead during the keyframe preview respawns the pipe
+    (stopped->playing); the purple triangle must stay on the pause icon
+    (owner 2026-12-03)."""
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(model, wf)
+    win._play_mode = "keyframe"
+    # the stopped->playing pair arrives asynchronously after a seek; stopped
+    # must not clear the mode (owner 2026-12-03)
+    win._on_engine_state("stopped")
+    win._on_engine_state("playing")
+    assert win._play_mode == "keyframe", "the mode was cleared by the respawn"
+    assert win._keyframe_mode is True, "the keyframe icon was lost"
+    # only a real finish returns to normal
+    win._on_engine_state("finished")
+    assert win._play_mode == "normal"
+
+
+def test_cut_preview_keyframes_are_always_inside_removed_regions():
+    """Both boundary keyframes of an instant cut must sit INSIDE removed spans
+    (owner 2026-12-03); a keyframe that falls on a kept edge is stepped
+    outward, and none is drawn in a kept region."""
+    from fractions import Fraction
+    from app.finalize import keyframe_ranges
+    from app.model import Region, TrimModel
+    from app.ui.mainwindow import cut_preview_points
+
+    fps = Fraction(25, 1)
+    # markers land EXACTLY on keyframes (2 s grid) — the reported case
+    model = TrimModel(fps, 1250, [Region(100, 200, 0, True),
+                                  Region(300, 400, 0, True)])
+    kfs = [i * 2.0 for i in range(11)]
+    from app.finalize import unremovable_regions
+    flagged = unremovable_regions(model.regions, model.kept_ranges(), kfs,
+                                  fps, 1250)
+    pts = cut_preview_points(model, kfs)
+    for t in pts:
+        frame = int(round(t * float(fps)))
+        assert model.is_deleted(frame), f"triangle at {t}s is in a KEPT span"
+    # both removals are swallowed by the GOP snap here: hatched, no triangles
+    assert flagged, "expected hatching on the unsplittable removals"
+    # and the cut itself uses the same keyframes
+    for s, e in keyframe_ranges(model.kept_ranges(), kfs, fps, 1250):
+        if s > 0:
+            assert model.is_deleted(s), f"cut starts at {s} in a kept span"
+        if e < 1250:
+            assert model.is_deleted(max(0, e - 1)), f"cut ends at {e} in a kept span"
+
+
+def test_keyframe_start_frame_and_icon_across_seek(qtbot, model, wf, monkeypatch):
+    """Regression pair (owner 2026-12-03): the keyframe preview must START on
+    the keyframe (seg[0]), and the purple icon must survive a playhead move
+    whose respawn emits stopped->playing ASYNCHRONOUSLY."""
+    import array
+    from fractions import Fraction
+    from app.model import Region, TrimModel
+    from app.playback import PlaybackEngine
+    from app.ui.mainwindow import MainWindow
+
+    import app.probe as probe_mod
+    fake_info = type("I", (), {"width": 640, "height": 360})()
+    monkeypatch.setattr(probe_mod, "probe", lambda path: fake_info)
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(model, wf)
+    win._keyframes = [0.0, 10.0]
+
+    started = {}
+    class _Sig:
+        def connect(self, fn): pass
+    class FakeEngine:
+        playhead = _Sig()
+        state_changed = _Sig()
+        state = "stopped"
+        def stop(self): self.state = "stopped"
+        def play(self, frame):
+            started["frame"] = frame
+            self.state = "playing"
+        def playable_frame(self, f):
+            return f
+    eng = FakeEngine()
+    win._engine = eng
+    monkeypatch.setattr("app.playback.PlaybackEngine",
+                        lambda *a, **k: eng)
+    win.wave.set_playhead(win._model.frame_to_seconds(150))   # marker at 6 s
+    monkeypatch.setattr(win, "_show_still", lambda f: None)
+    monkeypatch.setattr(type(win), "audio", property(
+        lambda self: type("A", (), {
+            "load": lambda self2, p: None,
+            "play_at": lambda self2, ms: None,
+            "stop": lambda self2: None})()))
+    win._on_play_keyframe()
+    assert started.get("frame") == 0, f"started at {started}, not the keyframe"
+
+    # the ASYNC stopped->playing pair arrives AFTER _on_seek returns
+    win._on_seek(200)
+    win._on_engine_state("stopped")        # arrives late, no _respawning set
+    win._on_engine_state("playing")
+    assert win._keyframe_mode is True, "keyframe icon lost after the seek"
+
+
+def test_tail_removal_without_keyframe_is_not_played_through():
+    """A removal that contains no keyframe used to be swallowed: the segment
+    ran on to the next keyframe (or EOF) and the preview played through the
+    removed material (owner 2026-12-03). The cut and the preview now stop at
+    the removal edge."""
+    from fractions import Fraction
+    from app.finalize import keyframe_ranges
+    from app.model import Region, TrimModel
+    from app.ui.mainwindow import cut_preview_points
+
+    fps = Fraction(25, 1)
+    model = TrimModel(fps, 500, [Region(300, 500, 0, True)])   # keep 0..12 s
+    kfs = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]                      # none after 10 s
+    ranges = keyframe_ranges(model.kept_ranges(), kfs, fps, 500)
+    assert ranges == [(0, 300)], ranges   # stops exactly at the removal
+    pts = cut_preview_points(model, kfs)
+    assert 12.0 in pts, pts               # the removal edge is marked
+    assert all(t <= 12.0 for t in pts), pts
+
+
+def test_unremovable_region_is_hatched_and_has_no_triangle(qtbot, model, wf):
+    """A removal the fast cut cannot remove (one keyframe inside it) is hatched
+    red, gets no triangle, and explains itself on hover (owner 2026-12-03)."""
+    from fractions import Fraction
+    from app.finalize import unremovable_regions
+    from app.model import Region, TrimModel
+    from app.ui.mainwindow import MainWindow, cut_preview_points
+
+    fps = Fraction(30, 1)
+    m = TrimModel(fps, 1200, [Region(600, 717, 0, True)])   # 20.0..23.9 s
+    kfs = [0.0, 5.1537, 10.0209, 15.0218, 20.0227, 25.0236, 30.0245]
+    spans = unremovable_regions(m.regions, m.kept_ranges(), kfs, fps, 1200)
+    assert spans == [(600, 717)], spans
+    assert cut_preview_points(m, kfs) == [], "a triangle was drawn on a kept region"
+
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 600)
+    win.load(m, wf)
+    win.show()                            # the widget needs a real geometry
+    qtbot.wait(50)
+    win._keyframes = kfs
+    win.refresh_cut_preview()
+    assert win.wave._unremovable == [(600, 717)]
+    x = win.wave.time_to_x(20.5)
+    tip = win.wave.unremovable_tip_at(x)
+    assert "cannot remove" in tip, tip
+    img = win.wave.grab().toImage()
+    y = int(win.wave.BADGE_STRIP) + 40
+    inside = [img.pixelColor(px, y) for px in range(int(x) - 30, int(x) + 30)]
+    outside_x = int(win.wave.time_to_x(30.0))      # a kept area, not hatched
+    outside = [img.pixelColor(px, y) for px in range(outside_x - 5, outside_x + 5)]
+    # the hatch only darkens/lightens the flagged span: some pixel there must
+    # differ from the untouched lane colour
+    lane_ref = {(c.red(), c.green(), c.blue()) for c in outside}
+    assert any((c.red(), c.green(), c.blue()) not in lane_ref for c in inside), \
+        "no hatch drawn inside the flagged span"
+
+
+def test_removable_region_keeps_its_triangle(qtbot, model, wf):
+    """A removal the fast cut CAN remove still shows its triangle and no hatch
+    (owner 2026-12-03)."""
+    from fractions import Fraction
+    from app.finalize import unremovable_regions
+    from app.model import Region, TrimModel
+    from app.ui.mainwindow import cut_preview_points
+
+    fps = Fraction(30, 1)
+    m = TrimModel(fps, 1200, [Region(310, 400, 0, True)])   # 10.3..13.3 s
+    kfs = [0.0, 5.1537, 10.0209, 15.0218, 20.0227]
+    assert unremovable_regions(m.regions, m.kept_ranges(), kfs, fps, 1200) == []
+    assert cut_preview_points(m, kfs), "the removable span lost its triangle"
+
+
+def test_hatch_never_paints_a_stale_span_after_marker_move(qtbot, model, wf):
+    """Moving a marker back and forth left a stale hatch span that painted only
+    half of the removed region red (owner report 2026-12-03). The widget may
+    only hatch frames that are STILL deleted."""
+    from fractions import Fraction
+    from app.model import Region, TrimModel
+    from app.ui.mainwindow import MainWindow
+
+    fps = Fraction(30, 1)
+    m = TrimModel(fps, 1200, [])
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.resize(900, 900)
+    win.load(m, wf)
+    win.show()
+    qtbot.wait(50)
+    win._markers = [300, 340, 380]
+    m.regions[:] = [Region(300, 340, 0, True)]      # only this half stays removed
+    win.wave.set_markers(win._markers)
+    win._keyframes = [0.0, 5.1537, 10.0209, 15.0218, 20.0227, 25.0236]
+
+    def cols(tag: str):
+        img = win.wave.grab().toImage()
+        y = int(win.wave.BADGE_STRIP) + int((win.wave.height()
+                                             - win.wave.BADGE_STRIP) * 0.4)
+        return {f: img.pixelColor(int(win.wave.time_to_x(f / 30.0)), y).name()
+                for f in list(range(305, 339, 2)) + list(range(350, 379, 2))}
+
+    win.wave.set_unremovable_regions([])
+    plain = cols("plain")
+    win.wave.set_unremovable_regions([(300, 380)])   # the stale span
+    hatched = cols("hatched")
+    stale = [f for f in range(350, 379, 2) if plain[f] != hatched[f]]
+    live = [f for f in range(305, 339, 2) if plain[f] != hatched[f]]
+    assert not stale, f"hatch painted frames that are no longer removed: {stale}"
+    assert live, "the still-removed part lost its hatch"
