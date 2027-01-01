@@ -335,23 +335,46 @@ def iter_peaks(src_path: str):
         threads.append(t)
         t.start()
 
+    # Snapshots are INCREMENTAL: only the windows decoded since the previous one
+    # go through Python. Rebuilding everything each time made the cost grow
+    # with the square of the length and starved the decoders of the GIL (327 s
+    # instead of about one disk pass on a 3.5 h six-track recording).
+    peaks_l = [array.array("h") for _ in range(count)]
+    mix_mn, mix_mx, mix_pk = (array.array("h") for _ in range(3))
+
     def snapshot() -> _MinMax:
         tracks = []
         for k in range(count):
             with locks[k]:
                 mn = array.array("h", mins_l[k])
                 mx = array.array("h", maxs_l[k])
-            pk = array.array("h", (_peak_mag(a, b)
-                                   for a, b in zip(mn, mx)))
+            start = len(peaks_l[k])
+            for i in range(start, len(mn)):
+                lo, hi = mn[i], mx[i]
+                peaks_l[k].append(_peak_mag(lo, hi))
+                if i < len(mix_mn):
+                    if lo < mix_mn[i]:
+                        mix_mn[i] = lo
+                    if hi > mix_mx[i]:
+                        mix_mx[i] = hi
+                    mix_pk[i] = _peak_mag(mix_mn[i], mix_mx[i])
+                else:
+                    mix_mn.append(lo)
+                    mix_mx.append(hi)
+                    mix_pk.append(_peak_mag(lo, hi))
             tracks.append(TrackWave(
-                names[k] if k < len(names) else f"Track {k + 1}", pk, mn, mx))
-        mn, mx = _mix(tracks)
-        pk = array.array("h", (_peak_mag(a, b) for a, b in zip(mn, mx)))
-        return _MinMax(pk, mn, mx, tracks)
+                names[k] if k < len(names) else f"Track {k + 1}",
+                array.array("h", peaks_l[k]), mn, mx))
+        return _MinMax(array.array("h", mix_pk), array.array("h", mix_mn),
+                       array.array("h", mix_mx), tracks)
 
     while not all(d.is_set() for d in dones):
         yield snapshot()
-        time.sleep(0.05)
+        # every snapshot repaints the whole timeline: redraw less often as the
+        # recording gets longer (50 ms at the start, 2 s from ~3 h on)
+        until = time.monotonic() + min(2.0, 0.05 + len(mix_pk) / 600_000)
+        while time.monotonic() < until and not all(d.is_set() for d in dones):
+            time.sleep(0.05)
     snap = snapshot()
     if sum(len(t.mins) for t in snap.tracks) == 0:
         # every parallel child came back empty: one single-process retry with
