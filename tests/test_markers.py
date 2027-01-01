@@ -443,7 +443,7 @@ def test_waveform_cache_never_touches_the_workdir(tmp_path):
     wf = load_waveform(src)
     side = sidecar_path(src)
     assert os.path.dirname(side) == session_wave_dir()
-    assert "video-trimmer-waves-" in session_wave_dir()
+    assert "minimal-video-trimmer" in session_wave_dir()
     assert not any(name.endswith(".vwv") for name in os.listdir(tmp_path)), \
         "a .vwv file was written into the source folder"
     assert len(wf.peaks) > 0
