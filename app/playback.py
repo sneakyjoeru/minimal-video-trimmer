@@ -17,12 +17,11 @@ from . import subproc
 import threading
 import time
 from collections import deque
-from contextlib import nullcontext as _nullcontext
 
 from PySide6.QtCore import Qt, QObject, QTimer, Signal
 
 from .model import TrimModel
-from .probe import _resolve, hwaccel_args
+from .probe import _HW_CACHE, _resolve, hwaccel_args
 
 FRAME_BUF = 64            # reader runs ahead of the presenter (bounded)
 
@@ -34,8 +33,10 @@ class _SegmentPipe(QObject):
     finished = Signal(int)          # source frame it ended at (exclusive end)
 
     def __init__(self, src: str, start_frame: int, end_frame: int,
-                 fps, height: int = 480, width: int = 854, parent=None):
+                 fps, height: int = 480, width: int = 854, parent=None,
+                 gpu: bool = False):
         super().__init__(parent)
+        self._gpu = gpu
         self.start_frame, self.end_frame = start_frame, end_frame
         self._fps = fps
         self._height = height
@@ -53,7 +54,7 @@ class _SegmentPipe(QObject):
         ff = _resolve("ffmpeg")
         t0 = float(self.start_frame) / float(self._fps)
         t1 = float(self.end_frame) / float(self._fps)
-        hw = hwaccel_args(self._src)
+        hw = hwaccel_args(self._src) if self._gpu else []
         self._proc = subproc.popen(
             # PLAN §2 input-side seek: -ss/-to BEFORE -i (review #9: output-
             # side -ss decodes from file start on every deep seek/respawn;
@@ -74,24 +75,19 @@ class _SegmentPipe(QObject):
         assert self._proc and self._proc.stdout
         size = self._size
         frame = self.start_frame
-        buf = bytearray()
         out = self._proc.stdout
         # ffmpeg -to bounds the OUTPUT TIME, which can let a few frames past
         # the exact frame boundary through; the segment contract is enforced
         # here instead: this pipe yields exactly [start_frame, end_frame).
         while not self._aborted.is_set() and frame < self.end_frame:
-            need = size - len(buf)
-            if need > 0:
-                try:
-                    chunk = out.read(need)
-                except OSError:      # _reap closed the pipe on stop()
-                    break
-                if not chunk:
-                    break
-                buf.extend(chunk)
-            if len(buf) < size:
-                continue
-            data, buf = bytes(buf[:size]), bytearray(buf[size:])
+            # one whole frame per read, no copies: reassembling 8 MB frames in
+            # a bytearray cost 40 % of the frame rate (70 against 117 fps)
+            try:
+                data = out.read(size)
+            except (OSError, ValueError):   # _reap closed the pipe on stop()
+                break
+            if len(data) < size:
+                break
             # BACKPRESSURE: block while the presenter is behind. Dropping the
             # oldest frame made a whole 2-min clip decode ahead, leaving only
             # the tail to play — "Play skips through the whole video"
@@ -140,6 +136,7 @@ class PlaybackEngine(QObject):
     """Plays the kept ranges in order; emits playhead(source_frame) as it goes."""
 
     playhead = Signal(int)          # source frame presented
+    started = Signal(int)           # first picture after play/seek/segment jump
     state_changed = Signal(str)     # "playing" | "stopped" | "finished"
 
     def __init__(self, src: str, model: TrimModel, fps=None, height: int = 480,
@@ -178,14 +175,20 @@ class PlaybackEngine(QObject):
         self.last_frame_bytes: bytes | None = None   # preview feed (no re-scrub)
         self.state = "stopped"
         self.frame_size_seen = None
-        self._t0 = time.monotonic()      # play() wall clock (catch-up pacing)
-        self._presented = 0
+        # picture clock: frame `_base` is due at wall time `_t0`. It starts with
+        # the first picture, not with the button press, and follows the sound
+        # (align()), which is never moved to follow the picture.
+        self._t0 = time.monotonic()
+        self._base = 0.0
+        self._announce = True
+        self._spawned_at = 0.0
+        self._late_since: float | None = None
+        self._gpu = False                # only after the CPU fell behind
 
     # --- control ---------------------------------------------------------------
     def play(self, from_frame: int = 0):
         self.stop()
-        self._t0 = time.monotonic()
-        self._presented = 0
+        self._announce = True
         self.state = "playing"
         self.state_changed.emit(self.state)
         self._present_from(from_frame)
@@ -212,8 +215,10 @@ class PlaybackEngine(QObject):
         # advance, retarget): width always matches the height ffmpeg scales to
         if self.aspect:
             self._width = max(2, round(self._height * self.aspect / 2) * 2)
+        self._spawned_at = time.monotonic()
         self._pipe = _SegmentPipe(self._src, start_frame, end_frame, self._fps,
-                                  self._height, self._width, parent=self)
+                                  self._height, self._width, parent=self,
+                                  gpu=self._gpu)
         # NOTE: no finished->advance connection. Decode EOF is not playback
         # EOF: the buffer still holds frames, so the presenter advances the
         # segment once it has drained it (see _present).
@@ -223,51 +228,97 @@ class PlaybackEngine(QObject):
         if not self._timer.isActive():
             self._timer.start()
 
+    def _clock_frame(self) -> float:
+        """The frame that should be on screen now."""
+        return self._base + (time.monotonic() - self._t0) * float(self._fps)
+
+    def align(self, audio_ms: float) -> bool:
+        """Move the picture clock to the sound position. False = the sound is
+        hopelessly behind (stalled for seconds) and has to jump forward."""
+        if self._announce or self.state != "playing" or self._present_ms:
+            return True
+        err = audio_ms / 1000.0 - self._clock_frame() / float(self._fps)
+        if err < -3.0:
+            return False
+        if 0.06 < abs(err) <= 3.0:           # below: player position jitter
+            gain = 1.0 if abs(err) > 0.3 else 0.3
+            self._base += err * gain * float(self._fps)
+        return True
+
     def _present(self):
-        """Paced presenter: hand one buffered frame to the UI per tick.
-        Frames are number-tagged by the reader; when playback starts mid-
-        segment the leading frames are dropped so the playhead is correct."""
+        """Presenter tick: show the frame that is due.
+
+        A late picture SKIPS frames and an early one waits, so it stays with
+        the sound; rewinding the sound instead repeated it audibly every few
+        seconds (2027-01-02). `present_interval_ms` (tests) turns the clock
+        off: one frame per tick, none skipped."""
         if self._pipe is None:
             return
+        due = None
+        if self._present_ms is None and not self._announce:
+            due = self._clock_frame()
         with self._pipe._lock:
-            while self._pipe.buffer and self._pipe.buffer[0][0] < self._current:
-                self._pipe.buffer.popleft()      # skip already-passed frames
-            if not self._pipe.buffer:
-                drained = self._pipe.eof
-                frame = data = None
-            else:
-                drained = False
-                frame, data = self._pipe.buffer.popleft()
+            buf = self._pipe.buffer
+            while buf and buf[0][0] < self._current:
+                buf.popleft()                # skip already-passed frames
+            if due is not None:
+                while len(buf) > 1 and buf[1][0] <= due:
+                    buf.popleft()            # a newer frame is due already
+                if buf and buf[0][0] > due + 0.5:
+                    return                   # not its turn yet
+            drained = not buf and self._pipe.eof
+            frame, data = buf.popleft() if buf else (None, None)
         if drained:
             self._segment_done(self._current)
             return
         if frame is None:
+            if due is not None:
+                self._check_lag(due)
             return
         limit = self._ranges[self._idx][1] if 0 <= self._idx < len(self._ranges) else 0
         if self.PREBUFFER_ON and limit - self._current <= self.PREBUFFER_FRAMES:
             self._prefetch_next()
-        self._presented += 1
         self.last_frame_bytes = data
         self._current = frame + 1
+        if due is not None and due - frame < self.MAX_LAG_S * float(self._fps):
+            self._late_since = None
+        if self._announce:
+            self._announce = False
+            self.started.emit(frame)         # starting the sound can block:
+            self._base = float(frame)        # the clock starts after it
+            self._t0 = time.monotonic()
         self.playhead.emit(frame)
-        # catch-up pacing: if the GUI stalls, present the frames that were due
-        # instead of one-per-tick (owner 2026-11-29: "2-3 frames in several
-        # seconds" while the window was busy). The extra frames are emitted
-        # AFTER the main one with their own variable: reusing `frame` here
-        # dropped the main frame and duplicated the last extra (owner
-        # 2026-12-12: test_no_frames_dropped gaps at 2,4,9)
-        due = int((time.monotonic() - self._t0) * float(self._fps))
-        extra = min(5, due - self._presented)
-        for _ in range(max(0, extra)):
-            with self._pipe._lock if self._pipe else _nullcontext():
-                buf = self._pipe.buffer if self._pipe else None
-                if not buf:
-                    break
-                f2, d2 = buf.popleft()
-            self._presented += 1
-            self.last_frame_bytes = d2
-            self._current = f2 + 1
-            self.playhead.emit(f2)
+
+    MAX_LAG_S = 0.4             # decoder this far behind the clock ...
+    LAG_GRACE_S = 2.0           # ... for this long -> lighten it. A short hiccup
+                                # recovers by skipping; a new pipe costs ~1 s
+
+    def _check_lag(self, due: float) -> None:
+        """The decoder itself cannot keep up: continue at the due frame with a
+        smaller picture, decoded on the GPU where there is one."""
+        now = time.monotonic()
+        if due - self._current < self.MAX_LAG_S * float(self._fps):
+            self._late_since = None
+            return
+        if self._late_since is None:
+            self._late_since = now
+        if now - max(self._late_since, self._spawned_at) < self.LAG_GRACE_S:
+            return
+        self._late_since = None
+        end = self._ranges[self._idx][1]
+        target = int(due)
+        if target >= end - float(self._fps):
+            return                           # nearly done: let it run out
+        if _HW_CACHE:
+            self._gpu = True
+        else:                                # test the decoder off the UI thread
+            threading.Thread(target=hwaccel_args, args=(self._src,),
+                             daemon=True).start()
+        if self._height > 480:
+            h = max(480, self._height * 2 // 3)
+            self._height = h - h % 2
+        self._current = target
+        self._spawn(target, end)
 
     PREBUFFER_FRAMES = 30       # start decoding the next segment this early
     PREBUFFER_ON = os.environ.get("MVT_PREBUF", "1") != "0"
@@ -281,7 +332,7 @@ class PlaybackEngine(QObject):
             return
         s, e = self._ranges[self._idx + 1]
         self._next_pipe = _SegmentPipe(self._src, s, e, self._fps, self._height,
-                                       self._width, parent=self)
+                                       self._width, parent=self, gpu=self._gpu)
         self._next_pipe.start()
 
     def _segment_done(self, ended_at: int):
@@ -302,7 +353,9 @@ class PlaybackEngine(QObject):
         if self._idx < len(self._ranges):
             s, e = self._ranges[self._idx]
             self._current = s
+            self._announce = True                # the sound jumps with us
             if self._next_pipe is not None:      # adopt the warm buffer
+                self._spawned_at = time.monotonic()
                 warm = self._next_pipe
                 self._next_pipe = None           # clear BEFORE _kill_pipe,
                 self._kill_pipe()                # which would stop it
