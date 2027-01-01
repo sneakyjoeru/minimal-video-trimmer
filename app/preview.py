@@ -21,7 +21,7 @@ import subprocess
 from . import subproc
 from fractions import Fraction
 
-from .probe import _resolve, hwaccel_args
+from .probe import _resolve
 
 
 def frame_seconds(frame: int, fps: Fraction) -> Fraction:
@@ -47,8 +47,7 @@ def scrub_png(src_path: str, frame: int, fps: Fraction, height: int = 360) -> by
     t = frame_seconds(frame, fps)
     ffmpeg = _resolve("ffmpeg")
     p = subproc.run(
-        [ffmpeg, "-nostdin", "-v", "error"] + hwaccel_args(src_path) +
-        ["-ss", str(float(t)), "-i", src_path,
+        [ffmpeg, "-nostdin", "-v", "error", "-ss", str(float(t)), "-i", src_path,
          "-map", "0:v", "-vf", f"trim=start_frame=0:end_frame=1,scale=-2:{height}",
          "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
