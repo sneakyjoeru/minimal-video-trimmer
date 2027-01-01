@@ -37,46 +37,23 @@ def test_hit_does_not_spawn_again(monkeypatch):
     assert len(calls) == before, "a hit must not start another ffmpeg"
 
 
-def test_extract_still_uses_hwaccel_when_available(monkeypatch):
-    """One-frame decodes go through the platform GPU decoder when the probe
-    says it works (owner 2026-12-28: 1440p60 scrub latency)."""
-    import app.probe as probe_mod
-    import app.still as still_mod
-    monkeypatch.setitem(probe_mod._HW_CACHE, "d3d11va", True)
-    monkeypatch.setitem(probe_mod._HW_CACHE, "videotoolbox", True)
-    argv = []
-    real_run = still_mod.subproc.run
-
-    def capture(args, **kw):
-        argv.extend(args)
-        return real_run(args, **kw)
-
-    monkeypatch.setattr(still_mod.subproc, "run", capture)
-    import sys as _sys
-    kind = {"win32": "d3d11va", "darwin": "videotoolbox"}.get(_sys.platform)
-    still_mod.extract_still(FIXTURE, 1.0, height=120)
-    if kind:
-        assert "-hwaccel" in argv and kind in argv, argv
-
-
-def test_scrub_cache_window_uses_hwaccel(monkeypatch):
+def test_single_frames_are_decoded_on_the_cpu(monkeypatch):
+    """Opening the GPU decoder costs more than one frame saves (measured twice
+    on 3440x1440@60: 1.2-2.0 s against 0.7 s to the first picture)."""
     import app.probe as probe_mod
     import app.scrub_cache as sc
-    monkeypatch.setitem(probe_mod._HW_CACHE, "d3d11va", True)
-    monkeypatch.setitem(probe_mod._HW_CACHE, "videotoolbox", True)
+    import app.still as still_mod
+    for kind in ("d3d11va", "videotoolbox"):
+        monkeypatch.setitem(probe_mod._HW_CACHE, kind, True)
     argv = []
-    real_popen = sc.subproc.popen
-
-    def capture(args, **kw):
-        argv.extend(args)
-        return real_popen(args, **kw)
-
-    monkeypatch.setattr(sc.subproc, "popen", capture)
+    run, popen = still_mod.subproc.run, sc.subproc.popen
+    monkeypatch.setattr(still_mod.subproc, "run",
+                        lambda a, **k: (argv.extend(a), run(a, **k))[1])
+    monkeypatch.setattr(sc.subproc, "popen",
+                        lambda a, **k: (argv.extend(a), popen(a, **k))[1])
+    assert still_mod.extract_still(FIXTURE, 1.0, height=120)[0]
     cache = sc.ScrubCache(FIXTURE, 320, 180, 25.0)
     cache.prime(1.0)
-    if cache._thread is not None:
-        cache._thread.join(timeout=30)
-    import sys as _sys
-    kind = {"win32": "d3d11va", "darwin": "videotoolbox"}.get(_sys.platform)
-    if kind:
-        assert "-hwaccel" in argv and kind in argv, argv
+    cache._thread.join(timeout=30)
+    assert cache.frame_at(1.0)
+    assert "-hwaccel" not in argv
