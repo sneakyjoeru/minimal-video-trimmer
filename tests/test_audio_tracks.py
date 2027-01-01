@@ -324,3 +324,39 @@ def test_zoomed_view_fades_waveform_edges(qtbot, four):
     d_redge = dist(img1, w.width() - 1)
     assert d_redge <= 12 and dist(img1, w.width() - 30) > d_redge, \
         "right edge must fade and recede"
+
+
+def test_open_reads_only_the_tail_of_a_long_recording(tmp_path, monkeypatch):
+    """probe() runs on the UI thread: demuxing a whole 57 GB recording froze
+    the window for 120 s. The packet scan must start near the end and still
+    find the same last packet as the full scan."""
+    from app import probe as probe_mod
+    src = _make(str(tmp_path / "long.mkv"), 2, duration=90)
+    full = probe_mod._max_packet_pts(src, [])
+    cmds = []
+    real = probe_mod.subproc.run
+    monkeypatch.setattr(probe_mod.subproc, "run",
+                        lambda a, **k: (cmds.append(a), real(a, **k))[1])
+    info = probe(src)
+    scans = [c for c in cmds if any("packet=" in str(x) for x in c)]
+    assert len(scans) == 1 and "-read_intervals" in scans[0], scans
+    assert abs(probe_mod._last_packet_end(src, info.duration_sec) - full) < 1e-6
+
+
+def test_tail_read_falls_back_to_the_full_scan(four, monkeypatch):
+    """A seek that yields no packets must not lose the real end."""
+    from app import probe as probe_mod
+    real = probe_mod._max_packet_pts
+    monkeypatch.setattr(probe_mod, "_max_packet_pts",
+                        lambda p, iv: 0.0 if iv else real(p, iv))
+    assert probe_mod._last_packet_end(four, 3600.0) > 3.5
+
+
+def test_incremental_snapshots_equal_a_full_rebuild(four):
+    wf = waveform.extract_peaks(four)
+    mn, mx = waveform._mix(list(wf.tracks))
+    assert wf.mins == mn and wf.maxs == mx
+    assert list(wf.peaks) == [waveform._peak_mag(a, b) for a, b in zip(mn, mx)]
+    for t in wf.tracks:
+        assert list(t.peaks) == [waveform._peak_mag(a, b)
+                                 for a, b in zip(t.mins, t.maxs)]
