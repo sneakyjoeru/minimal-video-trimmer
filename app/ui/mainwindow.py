@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from ..audio import AudioTrack
 from ..model import TrimModel
 from ..version import VERSION
+from .. import waveform as waveform_mod
 from ..waveform import Waveform
 from .previewview import PreviewView
 from .waveformwidget import WaveformWidget
@@ -811,6 +812,7 @@ class MainWindow(QWidget):
                                       aspect=info.width / max(1, info.height),
                                       ranges=ranges, keyframe_mode=True)
         self._engine.playhead.connect(self._on_engine_playhead)
+        self._engine.started.connect(self._on_engine_started)
         self._engine.state_changed.connect(self._on_engine_state)
         # start where the playhead (= the last marker set) is; inside a removed
         # span, resume at the next kept segment (owner 2026-11-30)
@@ -830,7 +832,7 @@ class MainWindow(QWidget):
         self._play_mode = "keyframe"
         self._engine.play(start)
         self.audio.load(self._wf.path)
-        self.audio.play_at(self._frame_ms(start))
+        self.audio.cue(self._frame_ms(start))   # plays with the first picture
         self._set_transport(True, keyframe=True)
 
     def _on_play(self):
@@ -866,6 +868,7 @@ class MainWindow(QWidget):
                                           height=self._pipe_h(),
                                           aspect=info.width / max(1, info.height))
             self._engine.playhead.connect(self._on_engine_playhead)
+            self._engine.started.connect(self._on_engine_started)
         self._engine.state_changed.connect(self._on_engine_state)
         self._play_mode = "normal"
         start = self._play_start_frame()
@@ -873,7 +876,7 @@ class MainWindow(QWidget):
         self._show_still(start)
         self._engine.play(start)
         self.audio.load(self._wf.path)          # PLAN: sound while playing
-        self.audio.play_at(self._frame_ms(start))
+        self.audio.cue(self._frame_ms(start))   # plays with the first picture
         self._set_transport(True)
 
     def _play_start_frame(self) -> int:
@@ -903,10 +906,12 @@ class MainWindow(QWidget):
         2026-12-03).
         """
         if state == "playing":
+            waveform_mod.PLAYING.set()
             self._set_transport(True,
                                 keyframe=self._play_mode == "keyframe")
             return
         if state in ("finished", "stopped"):
+            waveform_mod.PLAYING.clear()
             self.audio.stop()
             self._set_transport(False)
             # 'stopped' arrives ASYNCHRONOUSLY after every respawn too, so it
@@ -915,6 +920,11 @@ class MainWindow(QWidget):
             # seek returns (owner 2026-12-03: triangle still missing).
             if state == "finished":
                 self._play_mode = "normal"
+
+    def _on_engine_started(self, frame: int):
+        """First picture after play, a seek or a jump over a removed region:
+        the sound starts exactly there."""
+        self.audio.play_at(self._frame_ms(frame))
 
     def _on_engine_playhead(self, frame: int):
         # this slot runs 25x/s during playback; an exception here used to kill
@@ -926,7 +936,10 @@ class MainWindow(QWidget):
             record_exception("_on_engine_playhead", exc)
 
     def _present_engine_frame(self, frame: int):
-        self.audio.sync(self._frame_ms(frame))     # drift > 400 ms -> reseek
+        pos = self.audio.clock_ms()
+        if pos is not None and self._engine is not None \
+                and not self._engine.align(pos):
+            self.audio.play_at(self._frame_ms(frame))
         self.seek_to_frame(frame)
         # preview comes from the playback pipeline (no re-scrub subprocess per
         # presented frame — review #2 fix 2026-11-27)
@@ -952,10 +965,13 @@ class MainWindow(QWidget):
         """Pipe height follows the preview widget: a maximised window on a
         1440p monitor used to upscale 480p twice (once in Qt, smoothly, on
         the GUI thread) and crawl (owner 2026-12-12). Capped at the source
-        height and at 1080 so decoding never gets more expensive than the
-        source itself."""
+        height and at the pixel count of 1920x1080: an ultrawide picture of
+        1080 lines is a third bigger and could not be held at 60 fps."""
         h = self.preview.height() or self.PREVIEW_H
-        h = max(self.PREVIEW_H, min(1080, h))
+        info = getattr(self, "_media_info", None)
+        aspect = info.width / max(1, info.height) if info else 16 / 9
+        h = max(self.PREVIEW_H,
+                min(1080, int((1920 * 1080 / max(0.1, aspect)) ** 0.5), h))
         if self._src_h:
             h = min(h, self._src_h)
         return h - (h % 2)
@@ -1346,7 +1362,7 @@ class MainWindow(QWidget):
                 self._engine.play(target)
             finally:
                 self._respawning = False
-            self.audio.play_at(self._frame_ms(target))
+            self.audio.cue(self._frame_ms(target))
         else:
             self.seek_to_frame(frame)
             self.show_frame(frame)
