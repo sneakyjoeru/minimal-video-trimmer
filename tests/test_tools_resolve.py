@@ -1,5 +1,5 @@
 """ffmpeg/ffprobe discovery — regression tests for the 2026-11-27 field bug:
-on SneakyPC ffmpeg IS in PATH, yet the double-clicked app reported it missing
+on Windows ffmpeg IS in PATH, yet the double-clicked app reported it missing
 (stale-Explorer PATH). The resolver now also looks in the app's own folder and
 the standard install dirs, and `--checktools` reports what it sees."""
 import os
