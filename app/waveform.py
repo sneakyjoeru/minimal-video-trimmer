@@ -30,6 +30,13 @@ MAX_MIX_TRACKS = 6                # peaks consider at most six tracks (owner
                                   # 2026-12-11: "peaks rendered to up to 6")
 
 
+# Set while the preview plays: decoding the waveform at full speed takes the
+# disk and the interpreter away from the picture (33 instead of 58 pictures/s
+# on a 57 GB recording). The peaks then arrive slower, but keep arriving.
+PLAYING = threading.Event()
+PLAYING_PAUSE_S = 0.1              # per 2 s of audio and track, while playing
+
+
 def _peak_mag(a: int, b: int) -> int:
     """max(|a|, |b|) clamped to int16.
 
@@ -271,6 +278,8 @@ def _read_track(ffmpeg: str, src: str, idx: int, mins: array.array,
             with lock:
                 mins.extend(loc)
                 maxs.extend(hix)
+            if PLAYING.is_set():
+                time.sleep(PLAYING_PAUSE_S)
     finally:
         if p.poll() is None:
             p.kill()
@@ -372,8 +381,12 @@ def iter_peaks(src_path: str):
         yield snapshot()
         # every snapshot repaints the whole timeline: redraw less often as the
         # recording gets longer (50 ms at the start, 2 s from ~3 h on)
-        until = time.monotonic() + min(2.0, 0.05 + len(mix_pk) / 600_000)
-        while time.monotonic() < until and not all(d.is_set() for d in dones):
+        # and every 5 s while the preview plays (each redraw holds up the
+        # picture for 50-170 ms on a wide window)
+        shown = time.monotonic()
+        pause = min(2.0, 0.05 + len(mix_pk) / 600_000)
+        while (time.monotonic() - shown < (5.0 if PLAYING.is_set() else pause)
+               and not all(d.is_set() for d in dones)):
             time.sleep(0.05)
     snap = snapshot()
     if sum(len(t.mins) for t in snap.tracks) == 0:
