@@ -1216,6 +1216,7 @@ def test_keyframe_start_frame_and_icon_across_seek(qtbot, model, wf, monkeypatch
     class FakeEngine:
         playhead = _Sig()
         state_changed = _Sig()
+        started = _Sig()
         state = "stopped"
         def stop(self): self.state = "stopped"
         def play(self, frame):
@@ -1233,6 +1234,7 @@ def test_keyframe_start_frame_and_icon_across_seek(qtbot, model, wf, monkeypatch
         lambda self: type("A", (), {
             "load": lambda self2, p: None,
             "play_at": lambda self2, ms: None,
+            "cue": lambda self2, ms: None,
             "stop": lambda self2: None})()))
     win._on_play_keyframe()
     assert started.get("frame") == 0, f"started at {started}, not the keyframe"
