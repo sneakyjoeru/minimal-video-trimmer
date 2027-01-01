@@ -54,7 +54,7 @@ def test_sidecar_roundtrip_and_fast_second_open(fixture_path, tmp_path):
     magic, ver, srate, pps, count, size, mtime = __import__("struct").unpack(
         HEADER_FMT, head)
     # the fixture has two audio tracks -> v3 stores one lane per track
-    assert magic == MAGIC and ver in (2, 3) and count == len(wf1.peaks)
+    assert magic == MAGIC and ver in (2, 3, 4) and count == len(wf1.peaks)
 
 
 def test_sidecar_invalidates_on_mtime(fixture_path, tmp_path):
@@ -70,3 +70,32 @@ def test_sidecar_invalidates_on_mtime(fixture_path, tmp_path):
     wf = load_waveform(src)
     assert time.perf_counter() - t0 > 0.01  # re-extracted, not a cached read
     assert len(wf.peaks) > 0
+
+
+def test_saved_peaks_survive_a_restart(tmp_path, monkeypatch):
+    """The saved peaks live in the user cache, not in a temp dir that dies
+    with the process: reopening a huge recording must not decode it again."""
+    import shutil
+    import app.waveform as w
+    src = str(tmp_path / "clip.mkv")
+    shutil.copy(FIXTURE, src)
+    wf1 = w.load_waveform(src)
+    monkeypatch.setattr(w, "_CACHE_DIR", None)      # a fresh process
+    assert os.path.isfile(w.sidecar_path(src))
+    monkeypatch.setattr(w, "extract_peaks",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("decoded again")))
+    wf2 = w.load_waveform(src)
+    assert wf2.peaks == wf1.peaks and wf2.tracks == wf1.tracks
+
+
+def test_old_saved_peaks_are_pruned(tmp_path, monkeypatch):
+    import app.waveform as w
+    monkeypatch.setattr(w, "_CACHE_DIR", str(tmp_path))
+    for n in range(5):
+        p = tmp_path / f"{n}.vwv"
+        p.write_bytes(b"x" * 1000)
+        os.utime(p, (1000 + n, 1000 + n))
+    w._prune_cache(str(tmp_path / "4.vwv"), max_mb=0.0035)   # keep 3500 bytes
+    left = sorted(x.name for x in tmp_path.iterdir())
+    assert left == ["2.vwv", "3.vwv", "4.vwv"], left
