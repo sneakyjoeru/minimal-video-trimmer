@@ -74,8 +74,12 @@ class AudioTrack:
             return
         import time
         self._started_at = time.monotonic()
+        pos = max(0, int(ms))
         try:
-            self._player.setPosition(max(0, int(ms)))
+            dur = self._player.duration()          # ms, 0 while unknown
+            if dur > 0:
+                pos = min(pos, max(0, dur - 250))  # never seek past the end:
+            self._player.setPosition(pos)          # that wrapped to 0
             self._player.play()
         except RuntimeError:
             pass
@@ -101,7 +105,7 @@ class AudioTrack:
         try:
             if abs(self._player.position() - int(ms)) > SYNC_TOLERANCE_MS:
                 self._player.setPosition(max(0, int(ms)))
-                if self._player.playbackState() != QMediaPlayer.PlayingState:
+                if self._player.playbackState() != self._player.PlayingState:
                     self._player.play()
         except RuntimeError:
             pass
