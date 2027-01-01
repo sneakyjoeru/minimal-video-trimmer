@@ -2,6 +2,20 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.85 — 2027-01-01
+
+### Fixed
+- **Opening a long recording froze the window**: the duration check read every
+  packet of the file on the UI thread. It now reads only the last 20 seconds
+  (measured on a 57 GB / 3.5 h recording: 120.6 s -> 0.6 s).
+- **The waveform took almost three disk passes' worth of time**: every refresh
+  rebuilt all peaks from the start. Refreshes are incremental now (same
+  recording, six tracks: 327 s -> 121 s, identical peaks).
+- **The Windows builds of v1.0.83 and v1.0.84 reported themselves as v1.0.81**,
+  kept offering an update, and lacked the v1.0.82 audio re-sync crash fix: they
+  were built from a partly outdated source copy. The Linux file of v1.0.84 was
+  the v1.0.83 build. This release replaces both.
+
 ## v1.0.84 — 2027-01-01
 
 ### Fixed
