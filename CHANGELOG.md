@@ -2,6 +2,21 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.87 — 2027-01-02
+
+### Changed
+- **Saved sound peaks survive a restart**: the peaks were kept in a temp
+  folder removed at exit, so every launch analysed the whole recording again
+  (119 s for a 57 GB file). They now live in the per-user cache
+  (Windows `%LOCALAPPDATA%`, macOS `~/Library/Caches`, Linux `~/.cache`), capped
+  at 256 MB with the oldest removed first. Measured on the 57 GB recording:
+  119 s on the first open, **0.02 s** on every open after it and in a fresh
+  process.
+- The saved format (v4) also keeps each track's peaks and the mixed envelope,
+  so a cached open no longer recomputes them in Python (2.2 s -> 0.03 s).
+- First-time analysis stays disk-bound: a pass over the 57 GB file alone takes
+  116 s, the complete extraction 120 s.
+
 ## v1.0.86 — 2027-01-02
 
 Measured on a 57 GB / 3.5 h recording, 3440x1440 at 60 fps with six tracks, in
