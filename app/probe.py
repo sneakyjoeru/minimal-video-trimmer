@@ -17,13 +17,11 @@ _HW_CACHE: dict[str, bool] = {}
 
 
 def hwaccel_args(src: str) -> list[str]:
-    """GPU decode flags for one-frame decodes, probed once per platform.
+    """GPU decode flags for playback that the CPU cannot sustain, probed once.
 
-    A timeline scrub decodes from the previous keyframe to the target: on a
-    1440p60 HEVC recording that is up to ~120 CPU frames per still (tens of
-    ms each). The platform decoder cuts that to ~1-2 ms per frame; the probe
-    costs one extra ffmpeg run per app launch, cached per kind (owner
-    2026-12-28: timeline navigation "wasn't snappy" on the big recording)."""
+    Not used for stills, scrub windows or the start of playback: opening the
+    GPU decoder takes longer than it saves (measured on a 3440x1440@60 H.264
+    recording: first frame 1.2-2.0 s against 0.7 s, same frame rate)."""
     kind = {"win32": "d3d11va", "darwin": "videotoolbox"}.get(sys.platform)
     if not kind:
         return []
