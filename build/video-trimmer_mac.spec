@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # macOS spec (PLAN §7): --onefile EXE wrapped in a .app BUNDLE so the
 # bundle_identifier applies (plain onefile yields a bare binary, no .app —
-# measured on the mac box 2026-11-27). Linux/Windows use video-trimmer.spec.
+# measured on macOS, 2026-11-27). Linux/Windows use video-trimmer.spec.
 import os
 
 a = Analysis(
