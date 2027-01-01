@@ -16,7 +16,7 @@ import subprocess
 import threading
 
 from . import subproc
-from .probe import _resolve, hwaccel_args
+from .probe import _resolve
 
 WINDOW_SEC = 2.0        # frames decoded per spawn
 WINDOW_FPS = 10.0       # sampled frame rate inside the window
@@ -67,8 +67,7 @@ class ScrubCache:
 
     # --- worker -------------------------------------------------------------
     def _load(self, start: float, key0: int, gen: int) -> None:
-        argv = [_resolve("ffmpeg"), "-nostdin", "-v", "error"] + \
-            hwaccel_args(self.src) + [
+        argv = [_resolve("ffmpeg"), "-nostdin", "-v", "error",
                 "-ss", f"{start:.3f}", "-t", f"{WINDOW_SEC:.3f}", "-i", self.src,
                 "-an", "-sn", "-dn",
                 "-vf", f"fps={WINDOW_FPS},scale={self.width}:{self.height}",
