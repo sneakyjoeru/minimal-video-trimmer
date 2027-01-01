@@ -23,10 +23,18 @@ def _flags() -> int:
     return _CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
+_BELOW_NORMAL = 0x00004000          # Windows BELOW_NORMAL_PRIORITY_CLASS
+
+
 def _with_flags(kw: dict) -> dict:
+    low = kw.pop("low_priority", False)
     flags = kw.pop("creationflags", 0) | _flags()
+    if low and os.name == "nt":
+        flags |= _BELOW_NORMAL
     if flags:
         kw["creationflags"] = flags
+    if low and os.name != "nt" and "preexec_fn" not in kw:
+        kw["preexec_fn"] = lambda: os.nice(10)   # background work yields
     return kw
 
 
