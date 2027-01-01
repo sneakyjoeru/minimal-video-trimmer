@@ -2,6 +2,23 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.84 — 2027-01-01
+
+### Fixed
+- **Opening a huge recording took forever**: two full-file passes ran at once —
+  the waveform decode and the keyframe scan — saturating one disk. The keyframe
+  scan now chains after the waveform finishes, and the title bar shows a moving
+  `analysing audio… m:ss` clock so a multi-minute decode reads as progress, not
+  a hang (owner: a 57 GB / 3.5 h recording).
+
+## v1.0.83 — 2026-12-28
+
+### Fixed
+- **Timeline navigation on big recordings**: every click/drag ran a full ffmpeg
+  seek-to-keyframe spawn on the GUI thread (293–545 ms per still on a
+  3440×1440@60 file). Scrubs now serve from the window cache first; one-frame
+  decodes use the platform GPU decoder when the probe says it helps.
+
 ## v1.0.82 — 2026-12-28
 
 ### Fixed
