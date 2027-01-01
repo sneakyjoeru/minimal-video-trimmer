@@ -11,6 +11,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -109,24 +110,66 @@ class Waveform:
         return min(chunk), max(chunk)
 
 
-_SESSION_DIR: str | None = None
+_CACHE_DIR: str | None = None
+WAVE_CACHE_MAX_MB = 256         # total size kept on disk for saved peaks
 
 
 def session_wave_dir() -> str:
-    """Per-run temp dir for the peaks cache.
+    """Folder for the saved peaks: a per-user CACHE that survives restarts.
 
     Nothing is ever written next to the user's videos (owner 2026-11-29: "it
-    trash[es] the workdir") and the whole directory is removed when the app
-    exits — the waveform cache is a session artefact, not a file the owner has
-    to clean up.
+    trash[es] the workdir"). Saving it in the user's cache means a huge
+    recording is analysed ONCE: the second launch reads the peaks instead of
+    reading the whole file again (two minutes for a 57 GB recording). The
+    cache is capped at WAVE_CACHE_MAX_MB and the oldest files go first.
     """
-    global _SESSION_DIR
-    if _SESSION_DIR is None:
-        _SESSION_DIR = tempfile.mkdtemp(prefix="video-trimmer-waves-")
-        import atexit
-        import shutil as _shutil
-        atexit.register(_shutil.rmtree, _SESSION_DIR, True)
-    return _SESSION_DIR
+    global _CACHE_DIR
+    if _CACHE_DIR is None:
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            d = os.path.join(base, "minimal-video-trimmer", "waves")
+        elif sys.platform == "darwin":
+            d = os.path.expanduser("~/Library/Caches/minimal-video-trimmer/waves")
+        else:
+            base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+            d = os.path.join(base, "minimal-video-trimmer", "waves")
+        os.makedirs(d, exist_ok=True)
+        _CACHE_DIR = d
+    return _CACHE_DIR
+
+
+def _prune_cache(keep: str, max_mb: float = WAVE_CACHE_MAX_MB) -> None:
+    """Remove the oldest saved peaks when the cache is over its size cap."""
+    d = _CACHE_DIR
+    if not d:
+        return
+    try:
+        files, total = [], 0
+        for name in os.listdir(d):
+            if not name.endswith(".vwv"):
+                continue
+            path = os.path.join(d, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            files.append((st.st_mtime, st.st_size, path))
+            total += st.st_size
+        limit = max_mb * 1e6
+        if total <= limit:
+            return
+        for _mtime, size, path in sorted(files):
+            if total <= limit:
+                break
+            if os.path.normcase(path) == os.path.normcase(keep):
+                continue
+            try:
+                os.remove(path)
+                total -= size
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def sidecar_path(src_path: str) -> str:
@@ -147,9 +190,32 @@ def _read_sidecar(side: str, st: os.stat_result) -> Waveform | None:
             if len(head) == HEADER_SIZE:
                 magic, ver, srate, pps, count, size, mtime = struct.unpack(
                     HEADER_FMT, head)
-                if (magic == MAGIC and ver in (1, 2, 3) and srate == SAMPLE_RATE
+                if (magic == MAGIC and ver in (1, 2, 3, 4) and srate == SAMPLE_RATE
                         and pps == PEAKS_PER_SEC and size == st.st_size
                         and int(mtime) == int(st.st_mtime)):
+                    if ver == 4:
+                        (tcount,) = struct.unpack("<I", f.read(4))
+                        tracks = []
+                        for _ in range(tcount):
+                            (cnt,) = struct.unpack("<q", f.read(8))
+                            mn = array.array("h"); mn.frombytes(f.read(cnt * 2))
+                            mx = array.array("h"); mx.frombytes(f.read(cnt * 2))
+                            pk = array.array("h"); pk.frombytes(f.read(cnt * 2))
+                            tracks.append(TrackWave("", pk, mn, mx))
+                        (nlen,) = struct.unpack("<I", f.read(4))
+                        names = json.loads(f.read(nlen) or b"[]")
+                        for i, nm in enumerate(names):
+                            if i < len(tracks):
+                                t = tracks[i]
+                                tracks[i] = TrackWave(nm, t.peaks, t.mins, t.maxs)
+                        mn = array.array("h"); mn.frombytes(f.read(count * 2))
+                        mx = array.array("h"); mx.frombytes(f.read(count * 2))
+                        pk = array.array("h"); pk.frombytes(f.read(count * 2))
+                        if (len(mn) != count or len(mx) != count
+                                or len(pk) != count
+                                or any(len(t.mins) != count for t in tracks)):
+                            return None      # truncated file: decode again
+                        return Waveform(pk, pps, "", mn, mx, tuple(tracks))
                     if ver == 3:
                         (tcount,) = struct.unpack("<I", f.read(4))
                         tracks = []
@@ -204,6 +270,7 @@ def load_waveform(src_path: str) -> Waveform:
                         cached.mins, cached.maxs, cached.tracks)
     wf = extract_peaks(src_path)
     _write_sidecar(side, wf, st)
+    _prune_cache(side)
     return wf
 
 
@@ -476,23 +543,38 @@ def iter_waveform(src_path: str):
                   tuple(last.tracks))
     try:
         _write_sidecar(side, wf, st)
+        _prune_cache(side)
     except OSError:
         pass
     yield wf
 
 
 def _write_sidecar(side: str, wf: Waveform, st: os.stat_result) -> None:
-    """v3 stores every track's signed extremes (the timeline draws one lane
-    per track); v2 keeps the single mix; v1 (magnitudes) is still readable."""
+    """v4 stores every track's signed extremes AND peaks plus the mix, so a
+    cached load is a few byte copies; v3 (extremes only, peaks recomputed),
+    v2 (single mix) and v1 (magnitudes) are still readable."""
     tracks = list(wf.tracks)
-    ver = 3 if tracks else (2 if (wf.mins is not None and wf.maxs is not None)
-                            else 1)
+    full = wf.mins is not None and wf.maxs is not None
+    ver = 4 if tracks and full else (3 if tracks else (2 if full else 1))
     head = struct.pack(HEADER_FMT, MAGIC, ver, SAMPLE_RATE, wf.peaks_per_sec,
                        len(wf.peaks), st.st_size, int(st.st_mtime))
     tmp = side + ".part"
     with open(tmp, "wb") as f:
         f.write(head)
-        if ver == 3:
+        if ver == 4:
+            f.write(struct.pack("<I", len(tracks)))
+            for t in tracks:
+                f.write(struct.pack("<q", len(t.mins)))
+                f.write(t.mins.tobytes())
+                f.write(t.maxs.tobytes())
+                f.write(t.peaks.tobytes())
+            names = json.dumps([t.name for t in tracks]).encode("utf-8")
+            f.write(struct.pack("<I", len(names)))
+            f.write(names)
+            f.write(wf.mins.tobytes())
+            f.write(wf.maxs.tobytes())
+            f.write(wf.peaks.tobytes())
+        elif ver == 3:
             f.write(struct.pack("<I", len(tracks)))
             for t in tracks:
                 f.write(struct.pack("<q", len(t.mins)))
