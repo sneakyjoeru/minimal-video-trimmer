@@ -3,6 +3,7 @@ the bottom, marker/segment buttons. Playback engine arrives in step 6."""
 from __future__ import annotations
 
 import os
+import time
 from fractions import Fraction
 
 from PySide6.QtCore import QEvent, QTimer, Qt, Signal
@@ -440,6 +441,7 @@ class MainWindow(QWidget):
         import threading
         self._wf = Waveform(__import__("array").array("h"), 100, path)
         self._wave_title = self.windowTitle()
+        self._wave_t0 = time.monotonic()
         self.setWindowTitle(f"{self._wave_title}  —  analysing audio…")
         self._wave_pending = None
         self._wave_final = None
@@ -474,6 +476,29 @@ class MainWindow(QWidget):
             self._wave_timer.stop()
             wf, self._wave_final = self._wave_final, None
             self._on_wave_done(wf)
+            return
+        # a moving clock while analysing: on a 57 GB recording the decode runs
+        # minutes and a static "analysing audio…" looked like a hang
+        # (owner 2027-01-01: "takes forever to open")
+        if getattr(self, "_wave_t0", None) is not None:
+            dt = int(time.monotonic() - self._wave_t0)
+            self.setWindowTitle(
+                f"{self._wave_title}  —  analysing audio… {dt // 60}:"
+                f"{dt % 60:02d}")
+
+    def _chain_keyframe_scan(self, path: str):
+        """The keyframe scan is a SECOND full-file pass; running it while the
+        waveform decode already saturates the disk doubled the wait (owner
+        2027-01-01). It starts once the waveform is done or failed."""
+        if not self.KF_ENABLED:
+            return
+        if getattr(self, "_kf_chain_armed", False):
+            return
+        self._kf_chain_armed = True
+        self._kf_delay = QTimer(self)
+        self._kf_delay.setSingleShot(True)
+        self._kf_delay.timeout.connect(lambda: self.start_keyframe_scan(path))
+        self._kf_delay.start(250)
 
     def _on_wave_peaks(self, wf: Waveform):
         self._wf = Waveform(wf.peaks, wf.peaks_per_sec, wf.path or self._wf.path,
@@ -489,11 +514,13 @@ class MainWindow(QWidget):
         self._on_wave_peaks(wf)
         if getattr(self, "_wave_title", None):
             self.setWindowTitle(self._wave_title)
+        self._chain_keyframe_scan(getattr(self._wf, "path", "") or "")
 
     def _on_wave_failed(self, msg: str):
         if getattr(self, "_wave_title", None):
             self.setWindowTitle(self._wave_title)
         self.preview.set_message(f"waveform failed: {msg[:120]}")
+        self._chain_keyframe_scan(getattr(self._wf, "path", "") or "")
 
     def _on_add_file(self):
         from PySide6.QtWidgets import QFileDialog
@@ -516,15 +543,14 @@ class MainWindow(QWidget):
         self.load(model)
         self.start_waveform(path)
         self.start_gpu_detect()     # background, after the UI + file are up
-        # timeline navigation has priority: the keyframe scan and the update
-        # check wait until the waveform is ready (owner 2026-12-01)
-        # parented single-shot timers: a static QTimer.singleShot outlived the
-        # window in tests and faulted on a deleted widget (2026-12-01)
-        self._kf_delay = QTimer(self)
-        self._kf_delay.setSingleShot(True)
-        self._kf_delay.timeout.connect(lambda: self.start_keyframe_scan(path))
-        if self.KF_ENABLED:
-            self._kf_delay.start(1500)
+        # timeline navigation has priority: the keyframe scan waits until the
+        # waveform is done (owner 2026-12-01; chained after the waveform on
+        # 2027-01-01 — two concurrent full-file passes doubled the wait on a
+        # 57 GB recording). The update check is one tiny API call, it waits on
+        # the window only. Parented single-shot timers: a static
+        # QTimer.singleShot outlived the window in tests and faulted on a
+        # deleted widget (2026-12-01)
+        self._kf_chain_armed = False
         self._upd_delay = QTimer(self)
         self._upd_delay.setSingleShot(True)
         self._upd_delay.timeout.connect(self._maybe_start_update_check)
