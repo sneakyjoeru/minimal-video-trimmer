@@ -504,7 +504,6 @@ class WaveformWidget(QWidget):
         p.drawPixmap(0, 0, self._layer)
         self._paint_dynamic(p, w, h)
         p.end()
-        self.update()
 
     def _paint_static(self, p: QPainter, w: int, h: int):
         p.fillRect(0, 0, w, h, BG)
