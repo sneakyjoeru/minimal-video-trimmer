@@ -5,7 +5,7 @@ a = Analysis(
     ['app/main.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('build/icons/app.png', 'app/assets')],
     hiddenimports=['PySide6.QtMultimedia'],
     hookspath=[],
     hooksconfig={},
@@ -32,6 +32,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=['build/icons/app.png'],
 )
 coll = COLLECT(
     exe,
