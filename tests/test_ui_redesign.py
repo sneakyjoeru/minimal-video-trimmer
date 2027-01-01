@@ -104,7 +104,8 @@ def test_audio_is_optional_and_silent_without_backend():
     from app.audio import AudioTrack
     track = AudioTrack()
     track.load("/nonexistent.mkv")      # must not raise either way
+    track.cue(1000)
     track.play_at(1000)
-    track.sync(2000)
+    track.clock_ms()
     track.stop()
     assert isinstance(track.available, bool)
