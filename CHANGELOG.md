@@ -2,6 +2,29 @@
 
 All notable changes to **Minimal Video Trimmer**. Newest first.
 
+## v1.0.86 — 2027-01-02
+
+Measured on a 57 GB / 3.5 h recording, 3440x1440 at 60 fps with six tracks, in
+a full-size window.
+
+### Fixed
+- **Parts of the sound were repeated during playback**: when the picture was
+  late, the sound was rewound to it (2-3 times in 20 s, by up to 2.9 s). The
+  sound is never moved back any more; the picture follows it and skips frames
+  when it is late. Sound and picture are about 10 ms apart, before 330-400 ms.
+- **The picture started 3-6 s after Play**, now 1-2 s, and the sound starts
+  together with it. The preview and single frames no longer open the GPU
+  decoder first, which took longer than it saved.
+- **The timeline redrew itself without pause**, which slowed the preview down
+  (since v1.0.79).
+- The crash fix of v1.0.82 raised another error in the log on every re-sync.
+
+### Changed
+- The preview is limited to the pixel count of 1920x1080. When the computer
+  cannot hold the frame rate for two seconds, it continues with a smaller
+  picture instead of falling behind.
+- The waveform loads more slowly while something is playing.
+
 ## v1.0.85 — 2027-01-01
 
 ### Fixed
