@@ -1354,3 +1354,49 @@ def test_hatch_never_paints_a_stale_span_after_marker_move(qtbot, model, wf):
     live = [f for f in range(305, 339, 2) if plain[f] != hatched[f]]
     assert not stale, f"hatch painted frames that are no longer removed: {stale}"
     assert live, "the still-removed part lost its hatch"
+
+
+def test_keyframe_scan_waits_for_waveform(qtbot, tmp_path, monkeypatch):
+    """The keyframe scan is a second full-file pass: it must not start while
+    the waveform decode already saturates the disk (owner 2027-01-01: a 57 GB
+    recording took forever to open because both ran at once). It chains after
+    the waveform finishes, and the title bar shows a moving clock meanwhile."""
+    import shutil, time as _t
+    from app.model import TrimModel
+    from app.probe import probe
+    from app.ui.mainwindow import MainWindow
+    from app.waveform import Waveform
+    import array
+
+    src = str(tmp_path / "clip.mkv")
+    shutil.copy(os.path.join(os.path.dirname(__file__), "fixtures",
+                             "fixture_2a.mkv"), src)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load_path(src)
+    # load_path must NOT arm the keyframe scan immediately
+    assert not getattr(win, "_kf_chain_armed", False)
+    kf_delay = getattr(win, "_kf_delay", None)
+    assert kf_delay is None or not kf_delay.isActive()
+    # let the waveform worker finish and the poll timer chain the scan
+    qtbot.waitUntil(lambda: getattr(win, "_kf_chain_armed", False),
+                     timeout=15000)
+    # the scan only arms AFTER the waveform finished: the title is back to the
+    # plain form (the "analysing audio…  m:ss" clock is gone)
+    assert "analysing audio" not in win.windowTitle()
+
+
+def test_wave_title_shows_elapsed_clock(qtbot, tmp_path):
+    """A static 'analysing audio…' looked like a hang on multi-minute decodes;
+    the title now carries a moving M:SS clock."""
+    import shutil
+    from app.ui.mainwindow import MainWindow
+    src = str(tmp_path / "clip.mkv")
+    shutil.copy(os.path.join(os.path.dirname(__file__), "fixtures",
+                             "fixture_2a.mkv"), src)
+    win = MainWindow()
+    qtbot.addWidget(win)
+    win.load_path(src)
+    win._wave_t0 = __import__("time").monotonic() - 75   # pretend 1:15 elapsed
+    win._wave_poll()
+    assert "1:15" in win.windowTitle()
