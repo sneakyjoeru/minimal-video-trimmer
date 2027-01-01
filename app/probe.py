@@ -213,7 +213,7 @@ def probe(path: str) -> MediaInfo:
     # element (owner file 2026-12-11: 359.7 s claimed, every stream ended at
     # 149.2 s — 58 % of the timeline drew as flat silence). Packet timestamps
     # are the truth; the header only wins when it agrees with them.
-    end_pts = _last_packet_end(path)
+    end_pts = _last_packet_end(path, duration_sec)
     if end_pts > 0 and (duration_sec <= 0 or duration_sec > end_pts + 0.5):
         duration_sec = end_pts
     duration_frames = round(duration_sec * fps)
@@ -235,61 +235,54 @@ def probe(path: str) -> MediaInfo:
                      height=int(v.get("height") or 480))
 
 
-def _last_packet_end(path: str) -> float:
+TAIL_SEC = 20.0         # how far before the claimed end the tail read starts
+
+
+def _last_packet_end(path: str, duration_hint: float = 0.0) -> float:
     """Seconds of the last packet across the video+audio streams (0 = unknown).
 
-    A demux-only ffprobe pass (no decoding): ~1-2 s on a multi-minute
-    recording, once per open. Returns the raw latest pts; probe() adds the
-    trailing frame so the timeline ends WITH the last picture.
+    Seeks close to the claimed end and demuxes from there to the end of the
+    file: wherever the seek lands, reading on to EOF sees the last packets. A
+    demux of the WHOLE file froze the window for 120 s on a 57 GB recording
+    (2027-01-01); that full pass is now only the fallback for a source where
+    the seek yields nothing.
     """
+    if duration_hint > TAIL_SEC * 2:
+        best = _max_packet_pts(
+            path, ["-read_intervals", f"{duration_hint - TAIL_SEC:.3f}%"])
+        if best > 0:
+            return best
+    return _max_packet_pts(path, [])
+
+
+def _max_packet_pts(path: str, interval: list[str]) -> float:
     # NOTE: no -select_streams here: ffprobe N-129308 prints NOTHING for
-    # `-select_streams v:a -show_entries packet=...` (measured 2026-12-11),
-    # so every stream is dumped and filtered below instead
-    cmd = [_resolve("ffprobe"), "-v", "error",
-           "-show_entries", "packet=stream_index,pts_time", "-of", "csv=p=0",
-           "-i", path]
-    try:
-        p = subproc.run(cmd, capture_output=True, text=True, timeout=300)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return 0.0
-    if p.returncode != 0:
-        return 0.0
-    last: dict[int, float] = {}
-    for line in p.stdout.splitlines():
-        idx, _, pts = line.strip().partition(",")
+    # `-select_streams v:a -show_entries packet=...` (measured 2026-12-11).
+    # The second shape is for ffprobe builds that emit the rows one field per
+    # line, which parsed to nothing (2026-12-12).
+    for entries in ("packet=stream_index,pts_time", "packet=pts_time"):
+        cmd = [_resolve("ffprobe"), "-v", "error", *interval,
+               "-show_entries", entries, "-of", "csv=p=0", "-i", path]
         try:
-            t = float(pts)
-        except ValueError:
-            continue
-        try:
-            i = int(idx)
-        except ValueError:
-            continue
-        if t > last.get(i, -1.0):
-            last[i] = t
-    best = max(last.values()) if last else 0.0
-    if best > 0:
-        return best
-    # retry without the stream index: some ffprobe builds emit the packet
-    # rows in another shape (one field per line), which parsed to nothing and
-    # left the container's over-claimed duration uncorrected — the timeline
-    # then ran past the audio with a flat tail (owner report 2026-12-12)
-    cmd2 = [_resolve("ffprobe"), "-v", "error",
-            "-show_entries", "packet=pts_time", "-of", "csv=p=0",
-            "-i", path]
-    try:
-        p2 = subproc.run(cmd2, capture_output=True, text=True, timeout=300)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return 0.0
-    if p2.returncode != 0:
-        return 0.0
-    for line in p2.stdout.splitlines():
-        try:
-            t = float(line.strip())
-        except ValueError:
-            continue
-        best = max(best, t)
-    return best
+            p = subproc.run(cmd, capture_output=True, text=True, timeout=300)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return 0.0
+        if p.returncode != 0:
+            return 0.0
+        best = 0.0
+        for line in p.stdout.splitlines():
+            fields = line.strip().split(",")
+            if "stream_index" in entries:
+                if len(fields) < 2:
+                    continue
+                fields = fields[1:]
+            try:
+                best = max(best, float(fields[0]))
+            except ValueError:
+                continue
+        if best > 0:
+            return best
+    return 0.0
 
 
 def _rate(text: str | None) -> Fraction | None:
