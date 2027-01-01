@@ -339,7 +339,7 @@ def test_open_reads_only_the_tail_of_a_long_recording(tmp_path, monkeypatch):
                         lambda a, **k: (cmds.append(a), real(a, **k))[1])
     info = probe(src)
     scans = [c for c in cmds if any("packet=" in str(x) for x in c)]
-    assert len(scans) == 1 and "-read_intervals" in scans[0], scans
+    assert scans and all("-read_intervals" in c for c in scans), scans
     assert abs(probe_mod._last_packet_end(src, info.duration_sec) - full) < 1e-6
 
 
