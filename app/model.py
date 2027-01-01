@@ -127,6 +127,23 @@ class TrimModel:
                                                      deleted)
         return True
 
+    def move_region_edges(self, old: int, new: int) -> int:
+        """Move every region edge sitting on marker `old` to `new` (owner
+        2026-11-30: dragging a marker must carry its deleted regions)."""
+        if old == new:
+            return 0
+        out = []
+        hit = 0
+        for r in self.regions:
+            start = new if r.start == old else r.start
+            end = new if r.end == old else r.end
+            if start != r.start or end != r.end:
+                hit += 1
+            if end > start:
+                out.append(Region(start, end, r.track, r.deleted))
+        self.regions = out
+        return hit
+
     def restore_range(self, start_frame: int, end_frame: int) -> int:
         """Mark overlapping DELETED regions as kept again (owner 2026-11-28:
         "option to restore region for playback and final cut"). Regions are
