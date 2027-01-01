@@ -25,7 +25,8 @@ def iter_keyframe_seconds(path: str):
             [ffprobe, "-v", "error", "-select_streams", "v:0",
              "-skip_frame", "nokey", "-show_entries", "frame=pts_time",
              "-of", "csv=p=0", path],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            low_priority=True)
     except OSError:
         return
     try:
